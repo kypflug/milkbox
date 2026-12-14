@@ -123,6 +123,7 @@ guidance. Report vulnerabilities privately as described in
 
 ## Stack
 
-Vanilla TypeScript + Vite + vite-plugin-pwa. The only runtime dependency is
-`@azure/msal-browser`. Fonts are self-hosted Schibsted Grotesk and Commit
+Vanilla TypeScript + Vite + vite-plugin-pwa. The runtime dependencies are
+`@azure/msal-browser` and `qrcode` (for invite QR codes). Fonts are
+self-hosted Schibsted Grotesk and Commit
 Mono (both SIL OFL — license texts ship in `public/fonts/`).
