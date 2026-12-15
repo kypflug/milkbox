@@ -642,8 +642,9 @@ as nothing depends on being secret except the secrets themselves.
   Workers **Custom Domain** (`[[routes]] pattern = "mb.direct",
   custom_domain = true`), which creates the DNS record and certificate
   itself. The Worker itself redirects plain HTTP (`308`, keeping the method)
-  and sends HSTS without preload, so neither needs a zone setting. Minimum
-  TLS 1.2 is a zone setting.
+  and sends HSTS without preload, so neither needs a zone setting. The
+  zone's minimum TLS version is 1.2 (set 2026-12-15; Cloudflare's default
+  is 1.0).
 - **Cloudflare token:** setup needs Account › Workers Scripts Edit and D1
   Edit, and on `mb.direct` Workers Routes Edit, DNS Edit and Zone Settings
   Edit. That token stays on your machine, in the main checkout's `.env`,
@@ -803,5 +804,4 @@ Two personal accounts A (pro) and B, plus a logged-out browser:
 No product questions are open; every decision is in the table at the top.
 The spikes are done, phase 1 is built, and its Worker is live at
 `mb.direct`. What's left before the client ships: the GitHub `links-worker`
-environment with its narrow token, minimum TLS 1.2 on the zone, and then
-moving the stuntcamp pin.
+environment with its narrow token, and then moving the stuntcamp pin.
