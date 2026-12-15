@@ -45,5 +45,10 @@ simple = { limit = 10, period = 60 }
 
 # No Workers Logs, no Logpush: the Worker logs nothing personal, and keeps
 # no request logs at all.
+# wrangler dev hands the Worker the route's host (mb.direct); make it HTTPS
+# too, as in production, or the Worker's plain-HTTP redirect fires locally.
+[dev]
+upstream_protocol = "https"
+
 [observability]
 enabled = false

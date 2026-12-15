@@ -73,6 +73,19 @@ async function save(record: ProRecord): Promise<void> {
 
 let lastRefresh = 0;
 let refreshing: Promise<ProRecord | null> | null = null;
+/**
+ * Bumped as an activation starts and again once it has saved, with
+ * `activating` counting those in progress. A refresh whose run overlapped
+ * one, or that would write while one is still saving, may hold the status
+ * from before it, so it keeps what the activation saved instead.
+ */
+let epoch = 0;
+let activating = 0;
+
+/** Whether a refresh that started at `started` may still write its result. */
+function refreshMayWrite(started: number): boolean {
+  return activating === 0 && epoch === started;
+}
 
 /**
  * Re-read the entitlement from mb.direct — only for an account that turned
@@ -81,16 +94,19 @@ let refreshing: Promise<ProRecord | null> | null = null;
 export function refreshPro(): Promise<ProRecord | null> {
   refreshing ??= (async () => {
     try {
+      const started = epoch;
       const current = await getProRecord();
       if (!current) return null;
       lastRefresh = Date.now();
       try {
         const status = await fetchProStatus();
+        if (!refreshMayWrite(started)) return getProRecord();
         const next: ProRecord = { status, checkedAt: Date.now() };
         await save(next);
         return next;
       } catch (err) {
         if (err instanceof ConsentRequiredError) {
+          if (!refreshMayWrite(started)) return getProRecord();
           const next: ProRecord = { ...current, consentLost: true };
           await save(next);
           return next;
@@ -138,10 +154,17 @@ export function describeProError(err: unknown): string {
 }
 
 async function activate(code?: string): Promise<ProRecord> {
-  const status = code ? await redeemCode(code) : await fetchProStatus();
-  const record: ProRecord = { status, checkedAt: Date.now() };
-  await save(record);
-  return record;
+  epoch++;
+  activating++;
+  try {
+    const status = code ? await redeemCode(code) : await fetchProStatus();
+    const record: ProRecord = { status, checkedAt: Date.now() };
+    await save(record);
+    return record;
+  } finally {
+    activating--;
+    epoch++;
+  }
 }
 
 async function beginLinksConsent(action: ProAction): Promise<void> {

@@ -16,6 +16,8 @@ const SKEW_S = 300;
 const JWKS_TTL_MS = 24 * 3600_000;
 /** An unknown `kid` refetches the keys at most this often. */
 const JWKS_REFETCH_MS = 5 * 60_000;
+/** After a failed fetch, no request tries again for this long, stale or not. */
+const JWKS_RETRY_MS = 30_000;
 
 export interface Creator {
   /** The account key: the token's `oid`, lower-cased. */
@@ -36,6 +38,9 @@ interface Jwk {
 let keys: Map<string, CryptoKey> = new Map();
 let fetchedAt = 0;
 let lastAttempt = 0;
+let lastFailure = 0;
+/** The fetch in flight, shared by every request that needs it. */
+let loading: Promise<void> | null = null;
 
 async function loadKeys(): Promise<void> {
   lastAttempt = Date.now();
@@ -61,19 +66,41 @@ async function loadKeys(): Promise<void> {
   fetchedAt = Date.now();
 }
 
+/** One fetch at a time; a failure starts the cooldown instead of throwing. */
+function refreshKeys(): Promise<void> {
+  loading ??= loadKeys()
+    .then(
+      () => {
+        lastFailure = 0;
+      },
+      err => {
+        lastFailure = Date.now();
+        console.error('[jwt] JWKS fetch failed:', err instanceof Error ? err.message : 'unknown');
+      },
+    )
+    .finally(() => {
+      loading = null;
+    });
+  return loading;
+}
+
+/**
+ * The key for `kid`. Stale keys keep serving while a refetch is cooling down
+ * after a failure, so an identity-provider outage costs one fetch per
+ * cooldown, not one per request. With no keys at all, that's a 503: the
+ * token may be fine, the service can't tell yet.
+ */
 async function keyFor(kid: string): Promise<CryptoKey | null> {
   const now = Date.now();
+  const coolingDown = now - lastFailure < JWKS_RETRY_MS;
   const stale = now - fetchedAt > JWKS_TTL_MS;
-  if (stale || (!keys.has(kid) && now - lastAttempt > JWKS_REFETCH_MS)) {
-    try {
-      await loadKeys();
-    } catch (err) {
-      // Keep serving with the keys already held; a token signed with an
-      // unknown key is refused below either way.
-      console.error('[jwt] JWKS fetch failed:', err instanceof Error ? err.message : 'unknown');
-    }
-  }
-  return keys.get(kid) ?? null;
+  const unknown = !keys.has(kid) && now - lastAttempt > JWKS_REFETCH_MS;
+  if (!coolingDown && (stale || unknown)) await refreshKeys();
+  else if (loading && (stale || !keys.has(kid))) await loading;
+  const key = keys.get(kid);
+  if (key) return key;
+  if (keys.size === 0) throw new HttpError(503, 'keys-unavailable');
+  return null;
 }
 
 function b64urlBytes(part: string): Uint8Array<ArrayBuffer> {

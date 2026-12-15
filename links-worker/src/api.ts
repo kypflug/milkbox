@@ -200,17 +200,35 @@ export async function mintCode(request: Request, env: Env, creator: Creator): Pr
   throw new HttpError(500, 'mint-failed');
 }
 
-/** GET /api/admin/codes — newest first. */
-export async function listCodes(env: Env, creator: Creator): Promise<Response> {
+const CODES_PAGE = 100;
+
+/**
+ * GET /api/admin/codes[?before=<id>] — newest first, a page at a time, so
+ * every code stays reachable (and revocable) however many there are. Ids are
+ * ULIDs, so id order is mint order. `next` is the cursor for the page after,
+ * or null on the last one.
+ */
+export async function listCodes(request: Request, env: Env, creator: Creator): Promise<Response> {
   requireAdmin(env, creator);
-  const { results } = await env.DB.prepare(
-    `SELECT c.id, c.code_last4, c.label, c.created_at, c.expires_at, c.redeemed_at, c.revoked_at,
+  const before = new URL(request.url).searchParams.get('before');
+  if (before !== null && !CODE_ID.test(before)) throw new HttpError(400, 'bad-cursor');
+  const select = `SELECT c.id, c.code_last4, c.label, c.created_at, c.expires_at, c.redeemed_at, c.revoked_at,
             (c.redeemed_by IS NOT NULL) AS redeemed, a.name AS redeemer_name
-     FROM upgrade_codes c LEFT JOIN accounts a ON a.oid = c.redeemed_by
-     ORDER BY c.created_at DESC LIMIT 200`,
-  ).all<CodeRow>();
+     FROM upgrade_codes c LEFT JOIN accounts a ON a.oid = c.redeemed_by`;
+  // Two statements, not "?1 IS NULL OR c.id < ?1": with the cursor bound,
+  // only a plain range lets SQLite seek to it rather than scan past every
+  // newer code on each older page.
+  const statement =
+    before === null
+      ? env.DB.prepare(`${select} ORDER BY c.id DESC LIMIT ?1`).bind(CODES_PAGE + 1)
+      : env.DB.prepare(`${select} WHERE c.id < ?1 ORDER BY c.id DESC LIMIT ?2`).bind(before, CODES_PAGE + 1);
+  const { results } = await statement.all<CodeRow>();
+  const page = results.slice(0, CODES_PAGE);
   const now = Date.now();
-  return json({ codes: results.map(row => codeView(row, now)) });
+  return json({
+    codes: page.map(row => codeView(row, now)),
+    next: results.length > CODES_PAGE ? (page.at(-1)?.id ?? null) : null,
+  });
 }
 
 /** POST /api/admin/codes/:id/revoke — the redeemer stops being Pro (unless allowlisted). */
