@@ -422,7 +422,7 @@ Milkbox API: JSON, CORS allowing only `https://milkbox.stuntcamp.app` and
 | `DELETE /api/links/:code` | Delete. Owner, always allowed. Returns `{ release: [{ itemId, permissionId }] }`: the OneDrive permissions that no other live link of the owner uses and that weren't adopted, for the client to delete. |
 | `DELETE /api/me` | Erase the caller: every link (retired, not reissued), the account row. A redeemed code stays bound, so erasing data doesn't end pro. Phase 1 has only the account row to erase. |
 | `POST /api/admin/codes` | Mint `{ label?, expiresAt? }` → `{ id, code, label, expiresAt }` (plaintext only here). `expiresAt` defaults to 30 days, `null` means never, at most a year. |
-| `GET /api/admin/codes` | List with status and redeemer name. |
+| `GET /api/admin/codes[?before=<id>]` | Newest first, 100 a page, with status and redeemer name → `{ codes, next }`; `next` is the cursor for the page after, or null. Settings › Admin shows "Show older codes" while there's one. |
 | `POST /api/admin/codes/:id/revoke` | Revoke `{ disableLinks? }`; freezes the redeemer's links, or disables them all. |
 | `POST /api/admin/links/:code/disable` | Takedown `{ reason }`. |
 | `POST /api/admin/accounts/:oid/disable-links` | Takedown of every link the account owns `{ reason }`. |

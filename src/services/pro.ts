@@ -73,6 +73,12 @@ async function save(record: ProRecord): Promise<void> {
 
 let lastRefresh = 0;
 let refreshing: Promise<ProRecord | null> | null = null;
+/**
+ * Bumped as an activation starts and again once it has saved. A refresh
+ * whose run overlapped one may have read the status from before it, so it
+ * keeps what the activation saved instead of writing over it.
+ */
+let epoch = 0;
 
 /**
  * Re-read the entitlement from mb.direct — only for an account that turned
@@ -81,16 +87,19 @@ let refreshing: Promise<ProRecord | null> | null = null;
 export function refreshPro(): Promise<ProRecord | null> {
   refreshing ??= (async () => {
     try {
+      const started = epoch;
       const current = await getProRecord();
       if (!current) return null;
       lastRefresh = Date.now();
       try {
         const status = await fetchProStatus();
+        if (epoch !== started) return getProRecord();
         const next: ProRecord = { status, checkedAt: Date.now() };
         await save(next);
         return next;
       } catch (err) {
         if (err instanceof ConsentRequiredError) {
+          if (epoch !== started) return getProRecord();
           const next: ProRecord = { ...current, consentLost: true };
           await save(next);
           return next;
@@ -138,10 +147,15 @@ export function describeProError(err: unknown): string {
 }
 
 async function activate(code?: string): Promise<ProRecord> {
-  const status = code ? await redeemCode(code) : await fetchProStatus();
-  const record: ProRecord = { status, checkedAt: Date.now() };
-  await save(record);
-  return record;
+  epoch++;
+  try {
+    const status = code ? await redeemCode(code) : await fetchProStatus();
+    const record: ProRecord = { status, checkedAt: Date.now() };
+    await save(record);
+    return record;
+  } finally {
+    epoch++;
+  }
 }
 
 async function beginLinksConsent(action: ProAction): Promise<void> {

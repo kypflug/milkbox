@@ -129,7 +129,7 @@ function codeStatusText(code: UpgradeCode): string {
 function codeRowHtml(code: UpgradeCode): string {
   const revokable = code.status === 'unredeemed' || code.status === 'redeemed';
   return `
-    <li class="settings-code-row">
+    <li class="settings-code-row" data-code-id="${escapeAttr(code.id)}">
       <div class="settings-code-main">
         <span class="settings-code-label">${escapeHtml(code.label ?? 'No label')}
           <span class="settings-mono">…${escapeHtml(code.last4)}</span></span>
@@ -162,7 +162,10 @@ const ADMIN_BODY_HTML = `
   </form>
   <div data-admin-minted></div>
   <h4 class="settings-sublabel">Codes</h4>
-  <ul class="settings-code-list" data-admin-codes></ul>`;
+  <ul class="settings-code-list" data-admin-codes></ul>
+  <div class="settings-actions" data-admin-more hidden>
+    <button class="settings-button" type="button" data-codes-more>Show older codes</button>
+  </div>`;
 
 function mintedHtml(minted: MintedCode): string {
   return `
@@ -191,13 +194,29 @@ export function mountProSettings(panel: HTMLElement): ProSettingsApi {
   let drawnKey = '';
   let busy = false;
   let minted: MintedCode | null = null;
+  /** The codes on screen, by id, and the cursor for the page after them. */
+  let shown = new Map<string, UpgradeCode>();
+  let nextCursor: string | null = null;
+
+  /** Redraw the Pro section, keeping a code being typed and its focus. */
+  function drawProBody(record: ProRecord | null): void {
+    const before = proBody.querySelector<HTMLInputElement>('input[name="code"]');
+    const typed = before?.value ?? '';
+    const focused = before !== null && document.activeElement === before;
+    proBody.innerHTML = proBodyHtml(record);
+    const after = proBody.querySelector<HTMLInputElement>('input[name="code"]');
+    if (after && typed) after.value = typed;
+    if (after && focused) after.focus();
+  }
 
   async function paint(): Promise<void> {
     const record = await getProRecord();
-    const key = JSON.stringify(record);
+    // Only what's drawn: a refresh that changes nothing but checkedAt
+    // mustn't redraw (and so reset) the section.
+    const key = JSON.stringify(record ? { status: record.status, consentLost: Boolean(record.consentLost) } : null);
     if (key !== drawnKey && !busy) {
       drawnKey = key;
-      proBody.innerHTML = proBodyHtml(record);
+      drawProBody(record);
     }
     if (about) about.hidden = !record;
     const admin = Boolean(record?.status.admin && !record.consentLost);
@@ -209,21 +228,44 @@ export function mountProSettings(panel: HTMLElement): ProSettingsApi {
       adminSection.hidden = true;
       adminBody.innerHTML = '';
       minted = null;
+      shown = new Map();
+      nextCursor = null;
     }
   }
 
+  function showMore(cursor: string | null): void {
+    nextCursor = cursor;
+    const more = adminBody.querySelector<HTMLElement>('[data-admin-more]');
+    if (more) more.hidden = cursor === null;
+  }
+
+  /** The newest page again, from the top. */
   async function loadCodes(): Promise<void> {
     const list = adminBody.querySelector<HTMLElement>('[data-admin-codes]');
     if (!list) return;
     try {
-      const codes = await listCodes();
-      list.innerHTML = codes.length
-        ? codes.map(codeRowHtml).join('')
+      const page = await listCodes();
+      shown = new Map(page.codes.map(code => [code.id, code]));
+      list.innerHTML = page.codes.length
+        ? page.codes.map(codeRowHtml).join('')
         : '<li class="settings-hint">No codes yet.</li>';
+      showMore(page.next);
     } catch (err) {
       console.debug('[Settings] Code list unavailable:', err);
       list.innerHTML = `<li class="settings-hint">${escapeHtml(describeProError(err))}</li>`;
+      showMore(null);
     }
+  }
+
+  /** The page after the ones on screen, appended. */
+  async function loadOlderCodes(): Promise<void> {
+    const list = adminBody.querySelector<HTMLElement>('[data-admin-codes]');
+    if (!list || !nextCursor) return;
+    const page = await listCodes(nextCursor);
+    const fresh = page.codes.filter(code => !shown.has(code.id));
+    for (const code of fresh) shown.set(code.id, code);
+    list.insertAdjacentHTML('beforeend', fresh.map(codeRowHtml).join(''));
+    showMore(page.next);
   }
 
   async function run(button: HTMLButtonElement | null, task: () => Promise<void>): Promise<void> {
@@ -326,6 +368,11 @@ export function mountProSettings(panel: HTMLElement): ProSettingsApi {
       return;
     }
 
+    if (button.dataset.codesMore !== undefined) {
+      void run(button, loadOlderCodes);
+      return;
+    }
+
     const revokeId = button.dataset.revoke;
     if (revokeId) {
       const row = button.closest('.settings-code-row');
@@ -334,7 +381,15 @@ export function mountProSettings(panel: HTMLElement): ProSettingsApi {
       void run(button, async () => {
         await revokeCode(revokeId);
         showToast('Code revoked');
-        await loadCodes();
+        // Update the row where it is, so an older page stays open.
+        const code = shown.get(revokeId);
+        if (code && row) {
+          const revoked: UpgradeCode = { ...code, status: 'revoked', revokedAt: Date.now() };
+          shown.set(revokeId, revoked);
+          row.outerHTML = codeRowHtml(revoked);
+        } else {
+          await loadCodes();
+        }
       });
     }
   };

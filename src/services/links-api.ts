@@ -178,10 +178,20 @@ export async function mintCode(label: string | null, expiresAt: number | null): 
   };
 }
 
-export async function listCodes(): Promise<UpgradeCode[]> {
-  const value = await linksFetch('/api/admin/codes');
+export interface CodePage {
+  codes: UpgradeCode[];
+  /** Cursor for the next (older) page; null on the last. */
+  next: string | null;
+}
+
+/** One page of codes, newest first; pass the previous page's `next` for the one after. */
+export async function listCodes(before?: string): Promise<CodePage> {
+  if (before !== undefined && !CODE_ID.test(before)) throw new LinksShapeError('Not a code id');
+  const value = await linksFetch(`/api/admin/codes${before ? `?before=${before}` : ''}`);
   if (!isRecord(value) || !Array.isArray(value.codes)) fail('code list');
-  return value.codes.map(validateUpgradeCode);
+  const next = value.next;
+  if (next !== null && next !== undefined && (typeof next !== 'string' || !CODE_ID.test(next))) fail('code list');
+  return { codes: value.codes.map(validateUpgradeCode), next: next ?? null };
 }
 
 export async function revokeCode(id: string): Promise<void> {

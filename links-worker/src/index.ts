@@ -40,7 +40,7 @@ async function route(request: Request, env: Env, path: string): Promise<Response
   }
   if (path === '/api/admin/codes') {
     if (method === 'POST') return mintCode(request, env, creator);
-    if (method === 'GET') return listCodes(env, creator);
+    if (method === 'GET') return listCodes(request, env, creator);
     throw new HttpError(405, 'method-not-allowed');
   }
   const revoke = /^\/api\/admin\/codes\/([^/]+)\/revoke$/.exec(path);
