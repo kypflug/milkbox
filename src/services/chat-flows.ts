@@ -16,6 +16,7 @@ import * as coordinator from './sync-coordinator';
 import { clearPendingAction, getPendingAction, setPendingAction, type PendingAction } from './pending-actions';
 import { showConsentInterstitial, showCreateChatSheet, showInviteSheet, showJoinProgress } from '../screens/chat-sheets';
 import { showToast } from '../components/toast';
+import { resumeProAction } from './pro';
 
 const CONSENT_DENIED_COPY = 'Milkbox needs OneDrive access for shared chats. You can try again anytime.';
 
@@ -30,7 +31,7 @@ function openChat(chatId: string): void {
   location.hash = `#chat/${chatId}`;
 }
 
-async function beginShareConsent(action: PendingAction): Promise<void> {
+async function beginShareConsent(action: ChatAction): Promise<void> {
   await setPendingAction({ ...action, consentRequested: true });
 
   // iOS in-app sheet recovery — on desktop the redirect fires first and this
@@ -55,8 +56,10 @@ async function beginShareConsent(action: PendingAction): Promise<void> {
   }
 }
 
+type ChatAction = Exclude<PendingAction, { type: 'pro' }>;
+
 /** Run an action that already holds share consent. */
-async function execute(action: PendingAction): Promise<void> {
+async function execute(action: ChatAction): Promise<void> {
   await clearPendingAction();
   if (action.type === 'create-chat') {
     await doCreate(action.name);
@@ -166,6 +169,11 @@ export function startReconnectFlow(chatId: string): void {
 export async function resumePendingAction(): Promise<void> {
   const action = await getPendingAction();
   if (!action) return;
+  // Milkbox Pro rides the same record, on its own (links-tier) consent.
+  if (action.type === 'pro') {
+    await resumeProAction(action);
+    return;
+  }
 
   if (await hasShareConsent()) {
     await execute(action);

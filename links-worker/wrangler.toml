@@ -1,0 +1,49 @@
+# Milkbox Pro link service at https://mb.direct. See docs/SHORT_LINKS_SPEC.md.
+#
+# Everything here is public on purpose. Secrets are `wrangler secret`s, never
+# [vars]: SESSION_KEY, CODE_PEPPER, ADMIN_OIDS, PRO_OIDS. Locally they live in
+# links-worker/.dev.vars, which git ignores.
+name = "milkbox-links"
+main = "src/index.ts"
+compatibility_date = "2026-12-01"
+workers_dev = false
+preview_urls = false
+# Set explicitly so a scoped API token never has to enumerate memberships.
+account_id = "d21847b290ef4e6c41919466ffe2455c"
+
+# A Workers Custom Domain: Cloudflare creates the DNS record and certificate.
+[[routes]]
+pattern = "mb.direct"
+custom_domain = true
+
+[vars]
+# Milkbox's app registration: creator tokens must carry this audience.
+CLIENT_ID = "2746e456-8b09-4d41-94df-564b79d791ed"
+# "Milkbox Links": visitor sign-in for private links (phase 4).
+VISITOR_CLIENT_ID = "55cd9c0a-adfd-41f7-9cdf-bcf8204555f7"
+# Origins allowed to call /api/* from a browser.
+ALLOWED_ORIGINS = "https://milkbox.stuntcamp.app http://localhost:5173"
+
+[[d1_databases]]
+binding = "DB"
+database_name = "milkbox-links"
+# Filled in when the database is created (`wrangler d1 create milkbox-links`).
+# Local development (`npm run migrate:local`, `npm run dev`) doesn't need it.
+database_id = "00000000-0000-0000-0000-000000000000"
+migrations_dir = "migrations"
+
+# Per-IP limit on code redemption. The binding counts in memory and stores
+# nothing, so no IP is kept.
+# Daily housekeeping: prunes expired redeem counters (src/index.ts).
+[triggers]
+crons = ["17 4 * * *"]
+
+[[ratelimits]]
+name = "REDEEM_IP_LIMITER"
+namespace_id = "1001"
+simple = { limit = 10, period = 60 }
+
+# No Workers Logs, no Logpush: the Worker logs nothing personal, and keeps
+# no request logs at all.
+[observability]
+enabled = false

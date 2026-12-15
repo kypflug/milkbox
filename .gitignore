@@ -3,3 +3,8 @@ dist/
 dev-dist/
 *.local
 .DS_Store
+
+# Cloudflare Worker (links-worker/): local secrets and local D1/state
+.dev.vars
+.dev.vars.*
+.wrangler/

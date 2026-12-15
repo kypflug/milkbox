@@ -16,6 +16,7 @@ import {
   requestNotifyPermission,
 } from '../services/notify';
 import { PRIVATE_SCOPE, type Theme } from '../types';
+import { mountProSettings, PRO_ABOUT_HTML, PRO_SECTIONS_HTML } from './settings-pro';
 
 const NOTIFY_HINT =
   'Announce drops from your other devices while Milkbox is in the background.';
@@ -128,6 +129,7 @@ export function mountSettingsFlyout(
           </p>
           <button class="settings-button settings-button-danger" data-settings-action="sign-out">Sign out</button>
         </section>
+${PRO_SECTIONS_HTML}
 
         <section class="settings-section">
           <h3 class="settings-label">This device</h3>
@@ -178,7 +180,7 @@ export function mountSettingsFlyout(
             Shared chats live in the chat host's OneDrive. OneDrive grants every member edit
             access to the whole chat folder — Milkbox's own-drops-only rules are app-level
             courtesy, not OneDrive enforcement.
-          </p>
+          </p>${PRO_ABOUT_HTML}
         </section>
 
         <section class="settings-section">
@@ -201,6 +203,7 @@ export function mountSettingsFlyout(
   const resizeObserver = new ResizeObserver(() => {
     if (!panel.hidden) positionPanel();
   });
+  const pro = mountProSettings(panel);
 
   /** Built on open, so "Copy report" can write it inside the tap itself —
    *  Safari refuses clipboard writes that happen after an await. */
@@ -243,6 +246,7 @@ export function mountSettingsFlyout(
     positionPanel();
     closeButton.focus();
     void paintDiagnostics();
+    pro.onOpen();
   }
 
   function close(): void {
@@ -285,7 +289,7 @@ export function mountSettingsFlyout(
     if (event.key === 'Tab') {
       const focusable = [
         ...panel.querySelectorAll<HTMLElement>('button:not(:disabled), input:not(:disabled)'),
-      ];
+      ].filter(el => !el.closest('[hidden]'));
       const first = focusable[0];
       const last = focusable.at(-1);
       if (!first || !last) return;
@@ -425,6 +429,7 @@ export function mountSettingsFlyout(
     toggle,
     teardown() {
       resizeObserver.disconnect();
+      pro.teardown();
       trigger.removeEventListener('click', toggle);
       document.removeEventListener('pointerdown', onDocumentPointerDown);
       document.removeEventListener('keydown', onDocumentKeyDown);

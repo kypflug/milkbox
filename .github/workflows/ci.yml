@@ -26,6 +26,9 @@ jobs:
 
       - run: npm ci
       - run: npm run build
+      # links-worker/: typechecked against its committed runtime types, so
+      # no wrangler install is needed here.
+      - run: npm run check:worker
 
   dependency-review:
     if: github.event_name == 'pull_request'

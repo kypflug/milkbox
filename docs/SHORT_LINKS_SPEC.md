@@ -197,8 +197,10 @@ unlocks one thing: creating and managing short links.
   spent.
 - **Revoke** an unredeemed code and it can't be used. Revoke a redeemed code
   and that account stops being pro, unless it's allowlisted.
-- Redeeming is rate-limited to 5 attempts per 10 minutes, per account and
-  per IP.
+- Redeeming is rate-limited: 5 attempts per 10 minutes per account (a D1
+  counter, which outlives "Delete my data" until its window ends, so erasing
+  can't reset it; a daily cron prunes expired ones), and 10 per minute per
+  IP (the Workers rate-limiting binding, which stores nothing).
 
 **When pro ends**, existing links keep resolving but are frozen
 (`frozen_at`). The owner can revoke them but can't edit them or make new
@@ -411,15 +413,15 @@ Milkbox API: JSON, CORS allowing only `https://milkbox.stuntcamp.app` and
 
 | Method & path | Does |
 | --- | --- |
-| `GET /api/me` | `{ pro, source: 'allowlist'\|'code'\|'admin'\|null, admin, proEndedAt? }` |
-| `POST /api/redeem` `{ code }` | Bind the code to the caller. |
+| `GET /api/me` | `{ pro, source: 'allowlist'\|'code'\|'admin'\|null, admin, code?: { last4, redeemedAt }, proEndedAt? }`. Read-only: checking from another device never re-creates an erased account. The account row is written on a successful redeem or a mint (and, from phase 2, a link). |
+| `POST /api/redeem` `{ code }` | Bind the code to the caller → the same body as `/api/me`. Errors: `invalid-code` (400 malformed, 404 unknown or revoked), `code-used` (409), `code-expired` (410), `already-pro` (409, code not spent), `rate-limited` (429). |
 | `GET /api/links` | The caller's links (all fields except `od_*`). |
 | `GET /api/names/:name` | `{ available, reason? }` for a custom name: taken, reserved, held, or malformed. Pro only, rate-limited. |
 | `POST /api/links` | Create. Body: `kind, visibility, dropId, scopeId, name?, url \| text \| file{…, targetUrl, embedUrl?, itemId, permissions}, allowedEmails?, expiresAt?` → `{ code, shortUrl }`. Pro only. A taken `name` is a `409`. |
 | `PATCH /api/links/:code` | Update text/url/caption, visibility, emails, expiry. Owner + pro, not frozen. |
 | `DELETE /api/links/:code` | Delete. Owner, always allowed. Returns `{ release: [{ itemId, permissionId }] }`: the OneDrive permissions that no other live link of the owner uses and that weren't adopted, for the client to delete. |
-| `DELETE /api/me` | Erase the caller: every link (retired, not reissued), the account row. A redeemed code stays bound, so erasing data doesn't end pro. |
-| `POST /api/admin/codes` | Mint `{ label, expiresAt? }` → `{ id, code }` (plaintext only here). |
+| `DELETE /api/me` | Erase the caller: every link (retired, not reissued), the account row. A redeemed code stays bound, so erasing data doesn't end pro. Phase 1 has only the account row to erase. |
+| `POST /api/admin/codes` | Mint `{ label?, expiresAt? }` → `{ id, code, label, expiresAt }` (plaintext only here). `expiresAt` defaults to 30 days, `null` means never, at most a year. |
 | `GET /api/admin/codes` | List with status and redeemer name. |
 | `POST /api/admin/codes/:id/revoke` | Revoke `{ disableLinks? }`; freezes the redeemer's links, or disables them all. |
 | `POST /api/admin/links/:code/disable` | Takedown `{ reason }`. |
@@ -492,9 +494,12 @@ capped at 200 per account per day.
   "Pro ended"), an "Enter an upgrade code" field with "Already have Pro?
   Turn it on" beneath it, and, for anyone who has links, "Your links"
   (every link with kind, visibility, opens, Revoke) and "Delete all my
-  links", which revokes each one and then calls `DELETE /api/me`. Drawing
-  the section makes no request and needs no consent; consent is asked when
-  a code is submitted or Pro is turned on.
+  links", which revokes each one and then calls `DELETE /api/me`. Until an
+  account has links (all of phase 1), the same place holds "Delete my data
+  at mb.direct", which calls `DELETE /api/me`. Drawing the section makes no
+  request and needs no consent; consent is asked when a code is submitted
+  or Pro is turned on. Once Pro is on, opening Settings refreshes the
+  status, as launch and focus do.
 - **Settings › Admin** (admins only): Mint a code (label, expiry) → the code
   with Copy/Share; a code list (unredeemed · redeemed by *name* · revoked ·
   expired) with Revoke and a "Disable all their links" option; "Disable a
@@ -578,6 +583,15 @@ being "still no server".
 they're true, and rewriting them early would describe a service that doesn't
 exist. (The README's stack line, which was already wrong in leaving out
 `qrcode`, was fixed alongside this spec.)
+
+**Done in phase 1**, which makes them false for accounts that turn Pro on:
+the review rules; `README.md:15–18`, for what phase 1 stores (account id
+and name; link contents join it in phase 2), plus a Pro bullet; the
+deployment steps in the README and CONTRIBUTING; the About line, worded
+for phase 1; `SECURITY.md`'s `mb.direct` (`abuse@` waits for phase 2,
+when there's content to report); and the `auth.ts` comment, now three
+tiers. Each of those is rewritten again by the phase that changes what
+it says.
 
 ## Public repository
 
@@ -782,5 +796,7 @@ Two personal accounts A (pro) and B, plus a logged-out browser:
 ## Open questions
 
 No product questions are open; every decision is in the table at the top.
-The spikes are done. What's left before phase 1 is the claim rewrites it
-opens with, and the Cloudflare setup.
+The spikes are done, and phase 1 is built and tested against a local
+Worker. What's left before it ships is the Cloudflare setup: the D1
+database, the Worker's secrets, the custom domain, and the deploy
+workflow's environment and token.

@@ -29,7 +29,13 @@ export type PendingAction =
       parkedSignedOut?: boolean;
     }
   | { type: 'create-chat'; name: string; createdAt: number; consentRequested?: boolean }
-  | { type: 'reconnect'; chatId: string; createdAt: number; consentRequested?: boolean };
+  | { type: 'reconnect'; chatId: string; createdAt: number; consentRequested?: boolean }
+  /**
+   * Milkbox Pro: turning it on, or redeeming `code`, across the links-tier
+   * consent redirect. The code is the user's own, typed a moment ago; the
+   * record is cleared on return, and goes stale after 15 minutes like any.
+   */
+  | { type: 'pro'; code?: string; createdAt: number; consentRequested?: boolean };
 
 export async function getPendingAction(): Promise<PendingAction | null> {
   const action = await getSetting<PendingAction>(KEY);

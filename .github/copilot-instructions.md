@@ -1,12 +1,28 @@
 # Milkbox review guidance
 
-- Preserve the privacy boundary: Milkbox is a static client with no server.
-  Sign-in and all private-feed traffic use only the signed-in user's OneDrive
-  App Folder through `Files.ReadWrite.AppFolder`. The one sanctioned broader
-  scope is delegated `Files.ReadWrite` for shared chats, and it may only ever
-  be requested through the incremental-consent flow in `src/services/auth.ts`
-  (share tier) after an explicit user action — never at sign-in, never for
-  solo users, and never any other scope or credential.
+- Preserve the privacy boundary. The client is static files, and the private
+  feed and shared chats have no server: sign-in and all private-feed traffic
+  use only the signed-in user's OneDrive App Folder through
+  `Files.ReadWrite.AppFolder`, and chats sync through OneDrive directly. The
+  client may ask for exactly two broader grants, each only through the
+  incremental-consent flows in `src/services/auth.ts` after an explicit user
+  action, never at sign-in, and never any other scope or credential:
+  - delegated `Files.ReadWrite` (share tier), for shared chats and, once
+    file short links ship, for a Pro user sharing a file with one;
+  - the `links` tier (`api://<CLIENT_ID>/links`), only after the user enters
+    an upgrade code or turns Pro on in Settings.
+- The one server is the Milkbox Pro link service in `links-worker/`
+  (`mb.direct`). It may hold only what `docs/SHORT_LINKS_SPEC.md` lists:
+  account ids and names, upgrade codes as hashes, and for short links their
+  target, text-drop text and captions, file name/size/type, named emails and
+  open counts. Never file bytes and never a Graph token: Graph tokens stay
+  in the browser, and the Worker never calls Graph. An account that never
+  turns Pro on makes no request to `mb.direct`.
+- Treat Worker responses as untrusted input, validated like OneDrive JSON.
+  In the Worker, treat every request as hostile: every `/api/*` call checks
+  the links-tier token (signature, `iss`, `tid`, `aud`, `exp`, `scp`);
+  secrets live in `wrangler secret`, never in `[vars]` or git; and nothing
+  personal is logged (no tokens, emails, codes, account ids or IPs).
 - Treat everything parsed from OneDrive as untrusted input: shared-chat JSON
   is written by other members' clients. New remote-parsed shapes go through
   `src/services/validate-drop.ts`-style validators, and every HTML attribute
@@ -42,6 +58,10 @@
   override, not an autocapture — stuntcamp screenshots the live site signed
   out, so it can only reach the sign-in screen. See the README for sizes.
 - Deployment pins a full commit SHA in stuntcamp's
-  `registry/apps/milkbox.json`; never a branch or short SHA.
-- Validate changes with `npm run build`. Do not add dependencies or tooling
-  without a concrete need.
+  `registry/apps/milkbox.json`; never a branch or short SHA. The links
+  Worker deploys only through the manual `links-worker-deploy` workflow from
+  `main`, and must stay compatible with the client that's pinned: deploy the
+  Worker first, then move the pin.
+- Validate changes with `npm run build`, and Worker changes with
+  `npm run check:worker`. Do not add dependencies or tooling without a
+  concrete need; the Worker has no runtime dependencies.
