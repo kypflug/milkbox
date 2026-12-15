@@ -28,7 +28,10 @@ jobs:
       run:
         working-directory: links-worker
     env:
-      # Narrow token: Workers Scripts Edit and D1 Edit on this account only.
+      # An environment secret of `links-worker`, not a repository secret.
+      # Narrow token: Account › Workers Scripts Edit and D1 Edit, and on the
+      # mb.direct zone Workers Routes Edit, because wrangler re-attaches the
+      # custom domain on every deploy. Add DNS Edit only if that step fails.
       CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7

@@ -102,11 +102,22 @@ function site(request: Request, url: URL): Response {
   return request.method === 'HEAD' ? new Response(null, response) : response;
 }
 
+/** Once a browser has seen mb.direct over HTTPS, it never tries plain HTTP. */
+const HSTS = { 'Strict-Transport-Security': 'max-age=31536000' };
+const LOCAL_HOSTS = new Set(['localhost', '127.0.0.1']);
+
 export default {
   async fetch(request, env): Promise<Response> {
     const url = new URL(request.url);
-    if (url.pathname === '/api' || url.pathname.startsWith('/api/')) return api(request, env, url);
-    return site(request, url);
+    // Plain HTTP reaches no route (wrangler dev excepted): redirect, keeping
+    // the method, before anything is read or answered.
+    if (url.protocol === 'http:' && !LOCAL_HOSTS.has(url.hostname)) {
+      url.protocol = 'https:';
+      return new Response(null, { status: 308, headers: { Location: url.toString(), 'Cache-Control': 'max-age=86400' } });
+    }
+    const response =
+      url.pathname === '/api' || url.pathname.startsWith('/api/') ? await api(request, env, url) : site(request, url);
+    return url.protocol === 'https:' ? withHeaders(response, HSTS) : response;
   },
 
   async scheduled(_controller, env): Promise<void> {

@@ -620,9 +620,10 @@ as nothing depends on being secret except the secrets themselves.
   as `ci.yml` does now.
 - **Two tokens.** The broad setup token (DNS, zone settings, D1, Workers)
   stays on your machine for the one-time setup. GitHub gets a narrower one:
-  Workers Scripts Edit and D1 Edit, plus whatever wrangler turns out to need
-  to keep the custom domain attached. A leaked deploy token then can't
-  repoint `mb.direct`.
+  Workers Scripts Edit and D1 Edit, plus Workers Routes Edit on `mb.direct`,
+  because wrangler re-attaches the custom domain on every deploy (DNS Edit
+  only if that turns out to be needed too). A leaked deploy token then
+  can't change the zone's settings or its other records.
 - **What Cloudflare and logs see.** "No IPs" describes what Milkbox keeps.
   Cloudflare still sees every request, as it already does for stuntcamp. The
   Worker logs nothing personal (no tokens, emails, codes paired with
@@ -640,15 +641,19 @@ as nothing depends on being secret except the secrets themselves.
   stuntcamp's router. It has no DNS records yet. The Worker attaches as a
   Workers **Custom Domain** (`[[routes]] pattern = "mb.direct",
   custom_domain = true`), which creates the DNS record and certificate
-  itself. Zone settings: Always Use HTTPS on, minimum TLS 1.2, HSTS without
-  preload at first.
-- **Cloudflare token:** the `CLOUDFLARE_API_TOKEN` in the local environment
-  (stuntcamp's) can list zones, but Cloudflare refuses it DNS, Worker
-  routes, zone settings and D1 on `mb.direct`. A new token, "milkbox-links
-  deploy", needs: Account › Workers Scripts Edit and D1 Edit; Zone
-  `mb.direct` › Workers Routes Edit, DNS Edit and Zone Settings Edit. It
-  stays on your machine for setup; GitHub gets a narrower one (see Public
-  repository).
+  itself. The Worker itself redirects plain HTTP (`308`, keeping the method)
+  and sends HSTS without preload, so neither needs a zone setting. Minimum
+  TLS 1.2 is a zone setting.
+- **Cloudflare token:** setup needs Account › Workers Scripts Edit and D1
+  Edit, and on `mb.direct` Workers Routes Edit, DNS Edit and Zone Settings
+  Edit. That token stays on your machine, in the main checkout's `.env`,
+  which git ignores; GitHub gets a narrower one (see Public repository).
+- **Cloudflare** (done 2026-12-15): D1 `milkbox-links` in WNAM, migration
+  0001 applied, the four secrets uploaded with the first deploy
+  (`wrangler deploy --secrets-file`, from a file deleted straight after),
+  `mb.direct` attached, and the daily cron at 04:17 UTC. Checked live:
+  HTTPS and the security headers, `401` without a valid token, CORS only
+  for Milkbox's origins, and a real links-tier token accepted as admin.
 - **Code location:** `links-worker/` in this repo: `wrangler.toml`,
   `src/`, `migrations/`, and static assets (landing CSS, fonts, favicon)
   served with Workers Static Assets. It has its own `package.json` with
@@ -796,7 +801,7 @@ Two personal accounts A (pro) and B, plus a logged-out browser:
 ## Open questions
 
 No product questions are open; every decision is in the table at the top.
-The spikes are done, and phase 1 is built and tested against a local
-Worker. What's left before it ships is the Cloudflare setup: the D1
-database, the Worker's secrets, the custom domain, and the deploy
-workflow's environment and token.
+The spikes are done, phase 1 is built, and its Worker is live at
+`mb.direct`. What's left before the client ships: the GitHub `links-worker`
+environment with its narrow token, minimum TLS 1.2 on the zone, and then
+moving the stuntcamp pin.

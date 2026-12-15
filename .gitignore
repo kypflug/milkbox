@@ -4,6 +4,10 @@ dev-dist/
 *.local
 .DS_Store
 
+# Local secrets, such as CLOUDFLARE_API_TOKEN. Never commit these.
+.env
+.env.*
+
 # Cloudflare Worker (links-worker/): local secrets and local D1/state
 .dev.vars
 .dev.vars.*

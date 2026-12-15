@@ -112,7 +112,10 @@ stuntcamp, so merging still ships nothing:
 2. When a release changes both the Worker and the client, deploy the Worker
    first. Every Worker change keeps working with the client that's live.
 
-Secrets are set with `wrangler secret put` and never committed.
+Secrets live only in Cloudflare (set with `wrangler secret put`) and are
+never committed; a deploy keeps them. The workflow's token is a secret of
+the `links-worker` environment, not of the repository, so only an
+approved run can use it.
 
 ### Regenerating brand assets
 

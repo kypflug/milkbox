@@ -27,9 +27,9 @@ ALLOWED_ORIGINS = "https://milkbox.stuntcamp.app http://localhost:5173"
 [[d1_databases]]
 binding = "DB"
 database_name = "milkbox-links"
-# Filled in when the database is created (`wrangler d1 create milkbox-links`).
+# Created 2026-12-15 with `wrangler d1 create milkbox-links` (region WNAM).
 # Local development (`npm run migrate:local`, `npm run dev`) doesn't need it.
-database_id = "00000000-0000-0000-0000-000000000000"
+database_id = "09d3d2af-a6d1-465d-ade0-a91644806a9b"
 migrations_dir = "migrations"
 
 # Per-IP limit on code redemption. The binding counts in memory and stores
