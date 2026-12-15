@@ -197,6 +197,8 @@ export function mountProSettings(panel: HTMLElement): ProSettingsApi {
   /** The codes on screen, by id, and the cursor for the page after them. */
   let shown = new Map<string, UpgradeCode>();
   let nextCursor: string | null = null;
+  /** Bumped by every reset of the list; a page load from before one is dropped. */
+  let listGeneration = 0;
 
   /** Redraw the Pro section, keeping a code being typed and its focus. */
   function drawProBody(record: ProRecord | null): void {
@@ -230,6 +232,7 @@ export function mountProSettings(panel: HTMLElement): ProSettingsApi {
       minted = null;
       shown = new Map();
       nextCursor = null;
+      listGeneration++;
     }
   }
 
@@ -239,18 +242,26 @@ export function mountProSettings(panel: HTMLElement): ProSettingsApi {
     if (more) more.hidden = cursor === null;
   }
 
-  /** The newest page again, from the top. */
+  /**
+   * The newest page again, from the top. Hiding "Show older codes" and
+   * bumping the generation first means no older page can start meanwhile,
+   * and one already in flight is dropped when it lands.
+   */
   async function loadCodes(): Promise<void> {
     const list = adminBody.querySelector<HTMLElement>('[data-admin-codes]');
     if (!list) return;
+    const generation = ++listGeneration;
+    showMore(null);
     try {
       const page = await listCodes();
+      if (generation !== listGeneration) return;
       shown = new Map(page.codes.map(code => [code.id, code]));
       list.innerHTML = page.codes.length
         ? page.codes.map(codeRowHtml).join('')
         : '<li class="settings-hint">No codes yet.</li>';
       showMore(page.next);
     } catch (err) {
+      if (generation !== listGeneration) return;
       console.debug('[Settings] Code list unavailable:', err);
       list.innerHTML = `<li class="settings-hint">${escapeHtml(describeProError(err))}</li>`;
       showMore(null);
@@ -261,7 +272,10 @@ export function mountProSettings(panel: HTMLElement): ProSettingsApi {
   async function loadOlderCodes(): Promise<void> {
     const list = adminBody.querySelector<HTMLElement>('[data-admin-codes]');
     if (!list || !nextCursor) return;
+    const generation = listGeneration;
     const page = await listCodes(nextCursor);
+    // The list was reset while this page was loading: it belongs to the old one.
+    if (generation !== listGeneration || !list.isConnected) return;
     const fresh = page.codes.filter(code => !shown.has(code.id));
     for (const code of fresh) shown.set(code.id, code);
     list.insertAdjacentHTML('beforeend', fresh.map(codeRowHtml).join(''));
