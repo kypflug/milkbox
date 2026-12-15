@@ -15,7 +15,9 @@ built as an installable PWA. Live at [milkbox.stuntcamp.app](https://milkbox.stu
 - **Sign in with your Microsoft account.** Milkbox stores your private feed
   in a private app folder in *your* OneDrive (`Apps/Milkbox`) via Microsoft
   Graph with the minimal `Files.ReadWrite.AppFolder` scope. There is no
-  server — the app is static files; your data never transits anything else.
+  server for your feed or your chats — the app is static files, and your
+  drops go only between your browser and OneDrive. The one exception is
+  Milkbox Pro, below, and nothing reaches it unless you turn Pro on.
 - **Each drop is a tiny JSON** (`drops/<ulid>.json`) tracked by the Graph
   delta API; file payloads live beside them (`files/<ulid>/…`), uploaded
   resumably in 10 MiB chunks when large. Device profiles live separately in
@@ -43,6 +45,15 @@ built as an installable PWA. Live at [milkbox.stuntcamp.app](https://milkbox.stu
   when one is focused.
 - **Installable PWA** with Web Share Target support — share text, links, or
   photos into Milkbox from any app's share sheet.
+- **Milkbox Pro is invite-only and opt-in.** You turn it on with an upgrade
+  code in Settings › Pro. It's the one part of Milkbox with a server: a
+  Cloudflare Worker at `mb.direct` ([`links-worker/`](links-worker)). Turning
+  it on asks Microsoft, once, for a token that works only with that service
+  and can't read your OneDrive. `mb.direct` then keeps your Microsoft account
+  id and display name. Settings › Pro deletes them, except that the id stays
+  on the code you redeemed, because that is what makes you Pro. It never
+  receives your files or a OneDrive token. Pro will add short links for drops
+  you choose; this release adds only the codes.
 
 ## Development
 
@@ -55,7 +66,24 @@ npm run preview    # serve the built app (service worker active)
 
 Auth requires an Azure app registration (SPA platform, personal Microsoft
 accounts, redirect URIs `http://localhost:5173/` and the production origin);
-its client ID goes in `src/services/auth-config.ts`.
+its client ID goes in `src/services/auth-config.ts`. Pro also needs that
+registration to expose a `links` scope.
+
+The Pro service in `links-worker/` has its own install. In development the
+client talks to it at `http://localhost:8787`:
+
+```bash
+cd links-worker
+npm ci
+npm run migrate:local  # create the local D1 database under .wrangler/
+npm run dev            # http://localhost:8787
+```
+
+It reads its secrets from `links-worker/.dev.vars`, which git ignores:
+`CODE_PEPPER` and `SESSION_KEY` (each 32 or more random characters),
+`ADMIN_OIDS` and `PRO_OIDS` (Microsoft account ids, as they appear in a
+token's `oid` claim, separated by spaces). `npm run check:worker` at the
+root typechecks it, as CI does.
 
 ## Deployment
 
@@ -72,6 +100,22 @@ from a pinned Milkbox commit, so nothing ships until that pin moves.
    - `thumbnail` — the refreshed hub card, if the look changed.
 4. stuntcamp's `validate` workflow clones and builds the pinned ref. Merging
    `main` there deploys.
+
+### The Pro service (`mb.direct`)
+
+`links-worker/` deploys on its own, from this repository rather than
+stuntcamp, so merging still ships nothing:
+
+1. Run the **links-worker-deploy** workflow (Actions, from `main`). It waits
+   for approval in the `links-worker` environment, applies any new D1
+   migrations, then deploys.
+2. When a release changes both the Worker and the client, deploy the Worker
+   first. Every Worker change keeps working with the client that's live.
+
+Secrets live only in Cloudflare (set with `wrangler secret put`) and are
+never committed; a deploy keeps them. The workflow's token is a secret of
+the `links-worker` environment, not of the repository, so only an
+approved run can use it.
 
 ### Regenerating brand assets
 
@@ -123,6 +167,7 @@ guidance. Report vulnerabilities privately as described in
 
 ## Stack
 
-Vanilla TypeScript + Vite + vite-plugin-pwa. The only runtime dependency is
-`@azure/msal-browser`. Fonts are self-hosted Schibsted Grotesk and Commit
+Vanilla TypeScript + Vite + vite-plugin-pwa. The runtime dependencies are
+`@azure/msal-browser` and `qrcode` (for invite QR codes). Fonts are
+self-hosted Schibsted Grotesk and Commit
 Mono (both SIL OFL — license texts ship in `public/fonts/`).

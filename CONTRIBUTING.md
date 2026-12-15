@@ -19,8 +19,8 @@ PWA/service-worker output. Run it before opening a pull request.
 
 - Keep each pull request focused and explain user-visible behavior.
 - Preserve backward compatibility with existing OneDrive drop records.
-- Do not commit credentials, access tokens, private account data, or generated
-  `dist/` output.
+- Do not commit credentials, access tokens, private account data, Worker
+  secrets (`links-worker/.dev.vars`), or generated `dist/` output.
 - Add dependencies only when the feature cannot reasonably use browser APIs or
   existing helpers.
 - Report security issues through the private channel in
@@ -28,4 +28,7 @@ PWA/service-worker output. Run it before opening a pull request.
 
 Milkbox is deployed separately by `kypflug/stuntcamp`, which builds a pinned
 Milkbox commit. After a Milkbox change merges, deployment requires a stuntcamp
-pull request updating `registry/apps/milkbox.json`.
+pull request updating `registry/apps/milkbox.json`. The Pro service in
+`links-worker/` deploys from this repository instead, through the manual
+`links-worker-deploy` workflow; when a change needs both, deploy the Worker
+first. See the README's Deployment section.

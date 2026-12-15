@@ -1,0 +1,362 @@
+/**
+ * Settings › Pro (everyone) and Settings › Admin (admins only).
+ *
+ * Drawing Pro reads only the local record (services/pro.ts): it makes no
+ * request and asks for no consent. Only Redeem and "Turn it on" do, and only
+ * an account that has turned Pro on refreshes from mb.direct when Settings
+ * opens. Everything mb.direct returns is escaped before it's drawn.
+ */
+
+import { showToast } from '../components/toast';
+import { listCodes, mintCode, revokeCode, type MintedCode, type UpgradeCode } from '../services/links-api';
+import {
+  deleteProData,
+  describeProError,
+  getProRecord,
+  onProChange,
+  refreshPro,
+  turnOnPro,
+  type ProRecord,
+} from '../services/pro';
+import { escapeAttr, escapeHtml } from '../utils/storage';
+
+export const PRO_SECTIONS_HTML = `
+        <section class="settings-section" data-pro-section>
+          <h3 class="settings-label">Pro</h3>
+          <div data-pro-body></div>
+        </section>
+
+        <section class="settings-section" data-admin-section hidden>
+          <h3 class="settings-label">Admin</h3>
+          <div data-admin-body></div>
+        </section>`;
+
+export const PRO_ABOUT_HTML = `
+          <p class="settings-hint" data-pro-about hidden>
+            Pro is the exception: Milkbox’s link service at <span class="settings-mono">mb.direct</span>
+            keeps your account id and name. Delete them in Settings › Pro; the id stays only on
+            the upgrade code you redeemed, because that’s what makes you Pro.
+          </p>`;
+
+const EXPIRY_CHOICES: Array<{ days: number | null; label: string }> = [
+  { days: 7, label: '7 days' },
+  { days: 30, label: '30 days' },
+  { days: 90, label: '90 days' },
+  { days: null, label: 'Never' },
+];
+
+function formatDate(ts: number): string {
+  return new Date(ts).toLocaleDateString(undefined, { day: 'numeric', month: 'short', year: 'numeric' });
+}
+
+function statusLine(record: ProRecord): string {
+  const { status } = record;
+  if (status.source === 'admin') return 'Pro · admin';
+  if (status.source === 'allowlist') return 'Pro · allowlisted';
+  if (status.source === 'code' && status.code) {
+    return `Pro · code …${status.code.last4} since ${formatDate(status.code.redeemedAt)}`;
+  }
+  if (status.proEndedAt) return `Pro ended ${formatDate(status.proEndedAt)}`;
+  return 'Not Pro';
+}
+
+function redeemFormHtml(firstTime: boolean): string {
+  return `
+    <form class="settings-inline-form" data-pro-redeem>
+      <input class="settings-input settings-code-input" name="code" type="text" maxlength="32"
+             autocomplete="off" autocapitalize="characters" spellcheck="false" enterkeyhint="go"
+             placeholder="MILK-XXXX-XXXX-XXXX" aria-label="Upgrade code">
+      <button class="settings-button" type="submit">Redeem</button>
+    </form>
+    ${
+      firstTime
+        ? `<p class="settings-hint settings-fine">
+            Turning Pro on connects this account to <span class="settings-mono">mb.direct</span>,
+            Milkbox’s link service, and Microsoft asks once to allow it.
+            <button class="settings-link-button" type="button" data-pro-action="turn-on">Already have Pro? Turn it on</button>
+          </p>`
+        : ''
+    }`;
+}
+
+function proBodyHtml(record: ProRecord | null): string {
+  if (!record) {
+    return `
+      <p class="settings-hint">
+        Pro adds short links for drops you choose, on <span class="settings-mono">mb.direct</span>.
+        It’s invite-only: enter an upgrade code to turn it on.
+      </p>
+      ${redeemFormHtml(true)}`;
+  }
+  if (record.consentLost) {
+    return `
+      <p class="settings-pro-status">${escapeHtml(statusLine(record))}</p>
+      <p class="settings-hint">Milkbox no longer has your permission to use mb.direct.</p>
+      <div class="settings-actions">
+        <button class="settings-button" type="button" data-pro-action="turn-on">Reconnect</button>
+      </div>`;
+  }
+  if (!record.status.pro) {
+    return `
+      <p class="settings-pro-status">${escapeHtml(statusLine(record))}</p>
+      <p class="settings-hint">Enter an upgrade code to turn Pro on.</p>
+      ${redeemFormHtml(false)}
+      <div class="settings-actions">
+        <button class="settings-button settings-button-danger" type="button" data-pro-action="delete">Delete my data at mb.direct</button>
+      </div>`;
+  }
+  return `
+    <p class="settings-pro-status">${escapeHtml(statusLine(record))}</p>
+    <p class="settings-hint">Short links for your drops arrive in a later update.</p>
+    <div class="settings-actions">
+      <button class="settings-button settings-button-danger" type="button" data-pro-action="delete">Delete my data at mb.direct</button>
+    </div>`;
+}
+
+function codeStatusText(code: UpgradeCode): string {
+  switch (code.status) {
+    case 'unredeemed':
+      return code.expiresAt ? `Unredeemed · expires ${formatDate(code.expiresAt)}` : 'Unredeemed · never expires';
+    case 'redeemed':
+      return `Redeemed by ${code.redeemer ?? 'an erased account'}${code.redeemedAt ? ` · ${formatDate(code.redeemedAt)}` : ''}`;
+    case 'revoked':
+      return `Revoked${code.revokedAt ? ` ${formatDate(code.revokedAt)}` : ''}`;
+    case 'expired':
+      return `Expired${code.expiresAt ? ` ${formatDate(code.expiresAt)}` : ''}`;
+  }
+}
+
+function codeRowHtml(code: UpgradeCode): string {
+  const revokable = code.status === 'unredeemed' || code.status === 'redeemed';
+  return `
+    <li class="settings-code-row">
+      <div class="settings-code-main">
+        <span class="settings-code-label">${escapeHtml(code.label ?? 'No label')}
+          <span class="settings-mono">…${escapeHtml(code.last4)}</span></span>
+        <span class="settings-code-status">${escapeHtml(codeStatusText(code))}</span>
+      </div>
+      ${
+        revokable
+          ? `<button class="settings-button settings-button-danger settings-button-small" type="button"
+                     data-revoke="${escapeAttr(code.id)}">Revoke</button>`
+          : ''
+      }
+    </li>`;
+}
+
+const ADMIN_BODY_HTML = `
+  <form class="settings-admin-mint" data-admin-mint>
+    <input class="settings-input" name="label" type="text" maxlength="60" autocomplete="off"
+           placeholder="Label, e.g. for Sam" aria-label="Code label">
+    <p class="settings-hint settings-fine">Expires if unused after</p>
+    <div class="settings-segment" role="radiogroup" aria-label="Expires if unused after">
+      ${EXPIRY_CHOICES.map(
+        choice => `
+        <button class="settings-segment-option${choice.days === 30 ? ' selected' : ''}" type="button"
+                role="radio" aria-checked="${choice.days === 30}" data-expiry="${choice.days ?? 'never'}">${choice.label}</button>`,
+      ).join('')}
+    </div>
+    <div class="settings-actions">
+      <button class="settings-button" type="submit">Mint a code</button>
+    </div>
+  </form>
+  <div data-admin-minted></div>
+  <h4 class="settings-sublabel">Codes</h4>
+  <ul class="settings-code-list" data-admin-codes></ul>`;
+
+function mintedHtml(minted: MintedCode): string {
+  return `
+    <div class="settings-minted">
+      <p class="settings-hint settings-fine">Shown only now. Copy or share it before you close Settings.</p>
+      <p class="settings-minted-code">${escapeHtml(minted.code)}</p>
+      <div class="settings-actions">
+        <button class="settings-button" type="button" data-minted="copy">Copy</button>
+        ${'share' in navigator ? '<button class="settings-button" type="button" data-minted="share">Share</button>' : ''}
+      </div>
+    </div>`;
+}
+
+export interface ProSettingsApi {
+  /** Settings opened: draw from the cache, then refresh if Pro is on. */
+  onOpen(): void;
+  teardown(): void;
+}
+
+export function mountProSettings(panel: HTMLElement): ProSettingsApi {
+  const proBody = panel.querySelector<HTMLElement>('[data-pro-body]')!;
+  const adminSection = panel.querySelector<HTMLElement>('[data-admin-section]')!;
+  const adminBody = panel.querySelector<HTMLElement>('[data-admin-body]')!;
+  const about = panel.querySelector<HTMLElement>('[data-pro-about]');
+
+  let drawnKey = '';
+  let busy = false;
+  let minted: MintedCode | null = null;
+
+  async function paint(): Promise<void> {
+    const record = await getProRecord();
+    const key = JSON.stringify(record);
+    if (key !== drawnKey && !busy) {
+      drawnKey = key;
+      proBody.innerHTML = proBodyHtml(record);
+    }
+    if (about) about.hidden = !record;
+    const admin = Boolean(record?.status.admin && !record.consentLost);
+    if (admin && adminSection.hidden) {
+      adminSection.hidden = false;
+      adminBody.innerHTML = ADMIN_BODY_HTML;
+      void loadCodes();
+    } else if (!admin && !adminSection.hidden) {
+      adminSection.hidden = true;
+      adminBody.innerHTML = '';
+      minted = null;
+    }
+  }
+
+  async function loadCodes(): Promise<void> {
+    const list = adminBody.querySelector<HTMLElement>('[data-admin-codes]');
+    if (!list) return;
+    try {
+      const codes = await listCodes();
+      list.innerHTML = codes.length
+        ? codes.map(codeRowHtml).join('')
+        : '<li class="settings-hint">No codes yet.</li>';
+    } catch (err) {
+      console.debug('[Settings] Code list unavailable:', err);
+      list.innerHTML = `<li class="settings-hint">${escapeHtml(describeProError(err))}</li>`;
+    }
+  }
+
+  async function run(button: HTMLButtonElement | null, task: () => Promise<void>): Promise<void> {
+    if (busy) return;
+    busy = true;
+    if (button) button.disabled = true;
+    try {
+      await task();
+    } catch (err) {
+      showToast(describeProError(err), 'error');
+    } finally {
+      busy = false;
+      if (button?.isConnected) button.disabled = false;
+      void paint();
+    }
+  }
+
+  async function startTurnOn(button: HTMLButtonElement | null, code?: string): Promise<void> {
+    await run(button, async () => {
+      const outcome = await turnOnPro(code);
+      if (outcome === 'redirecting') {
+        showToast('Opening Microsoft…');
+        return;
+      }
+      const record = await getProRecord();
+      showToast(record?.status.pro ? 'Pro is on' : 'Connected to mb.direct, but this account isn’t Pro');
+    });
+  }
+
+  const onSubmit = (event: SubmitEvent) => {
+    const form = event.target;
+    if (!(form instanceof HTMLFormElement)) return;
+    if (form.matches('[data-pro-redeem]')) {
+      event.preventDefault();
+      const input = form.querySelector<HTMLInputElement>('input[name="code"]')!;
+      const code = input.value.trim();
+      if (!code) {
+        input.focus();
+        return;
+      }
+      void startTurnOn(form.querySelector<HTMLButtonElement>('button[type="submit"]'), code);
+    } else if (form.matches('[data-admin-mint]')) {
+      event.preventDefault();
+      const label = form.querySelector<HTMLInputElement>('input[name="label"]')!.value.trim() || null;
+      const choice = form.querySelector<HTMLElement>('[data-expiry].selected')?.dataset.expiry ?? '30';
+      const expiresAt = choice === 'never' ? null : Date.now() + Number(choice) * 86_400_000;
+      void run(form.querySelector<HTMLButtonElement>('button[type="submit"]'), async () => {
+        minted = await mintCode(label, expiresAt);
+        form.reset();
+        const slot = adminBody.querySelector<HTMLElement>('[data-admin-minted]');
+        if (slot) slot.innerHTML = mintedHtml(minted);
+        await loadCodes();
+      });
+    }
+  };
+
+  const onClick = (event: MouseEvent) => {
+    const target = event.target instanceof Element ? event.target : null;
+    const button = target?.closest<HTMLButtonElement>('button');
+    if (!button || !panel.contains(button)) return;
+
+    const action = button.dataset.proAction;
+    if (action === 'turn-on') {
+      void startTurnOn(button);
+      return;
+    }
+    if (action === 'delete') {
+      if (!confirm('Delete what mb.direct keeps for this account? A code you redeemed stays yours, so Pro stays on.')) return;
+      void run(button, async () => {
+        await deleteProData();
+        showToast('Deleted your data at mb.direct');
+      });
+      return;
+    }
+
+    const expiry = button.dataset.expiry;
+    if (expiry) {
+      for (const option of button.parentElement?.querySelectorAll<HTMLButtonElement>('[data-expiry]') ?? []) {
+        const selected = option === button;
+        option.classList.toggle('selected', selected);
+        option.setAttribute('aria-checked', String(selected));
+      }
+      return;
+    }
+
+    const mintedAction = button.dataset.minted;
+    if (mintedAction && minted) {
+      const code = minted.code;
+      if (mintedAction === 'copy') {
+        // Inside the tap itself: Safari refuses clipboard writes after an await.
+        navigator.clipboard.writeText(code).then(
+          () => showToast('Code copied'),
+          () => showToast('Copy failed', 'error'),
+        );
+      } else {
+        navigator
+          .share({ text: `Your Milkbox Pro upgrade code: ${code}\nIn Milkbox, open Settings › Pro and enter it.` })
+          .catch(() => { /* dismissed */ });
+      }
+      return;
+    }
+
+    const revokeId = button.dataset.revoke;
+    if (revokeId) {
+      const row = button.closest('.settings-code-row');
+      const what = row?.querySelector('.settings-code-label')?.textContent?.replace(/\s+/g, ' ').trim() ?? 'this code';
+      if (!confirm(`Revoke ${what}? If it was redeemed, that account stops being Pro unless it’s allowlisted.`)) return;
+      void run(button, async () => {
+        await revokeCode(revokeId);
+        showToast('Code revoked');
+        await loadCodes();
+      });
+    }
+  };
+
+  const unsubscribe = onProChange(() => void paint());
+  panel.addEventListener('submit', onSubmit);
+  panel.addEventListener('click', onClick);
+
+  return {
+    onOpen() {
+      void (async () => {
+        await paint();
+        if (await getProRecord()) {
+          await refreshPro();
+          if (!adminSection.hidden) void loadCodes();
+        }
+      })();
+    },
+    teardown() {
+      unsubscribe();
+      panel.removeEventListener('submit', onSubmit);
+      panel.removeEventListener('click', onClick);
+    },
+  };
+}

@@ -5,6 +5,7 @@ import { drainShareInbox } from './services/share-inbox';
 import * as coordinator from './services/sync-coordinator';
 import { resumePendingAction, startCreateChatFlow, startJoinFlow, startReconnectFlow } from './services/chat-flows';
 import { setPendingAction } from './services/pending-actions';
+import { refreshPro, refreshProIfDue } from './services/pro';
 import { isValidShareToken } from './services/chats';
 import { renderSignIn } from './screens/sign-in';
 import { renderFeed, applySharePayload, hasUnsentDraft, isReloadAsked, showReloadPrompt, teardownScreenListeners } from './screens/feed';
@@ -371,6 +372,8 @@ async function enterApp(app: HTMLElement): Promise<void> {
   // A delete the last session left backing off is not made to wait out the
   // rest of it: the app starting is as good a moment as coming back to it.
   void coordinator.retryDeferredDeletes();
+  // Milkbox Pro: a no-op (no request at all) unless Pro was turned on here.
+  void refreshPro();
 
   // A notification tap on an already-open window arrives as a worker
   // message — route to the scope it named.
@@ -556,6 +559,7 @@ function setupResumeHandler(): void {
   const catchUp = () => {
     void coordinator.catchUpRegistry(true);
     void coordinator.retryDeferredDeletes();
+    refreshProIfDue();
   };
 
   document.addEventListener('visibilitychange', () => {

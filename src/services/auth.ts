@@ -7,7 +7,7 @@ import {
   BrowserAuthError,
 } from '@azure/msal-browser';
 import { backupMsalCache, clearMsalCacheBackup } from './msal-cache-backup';
-import { CLIENT_ID, ACCOUNT_HINT_KEY } from './auth-config';
+import { CLIENT_ID, ACCOUNT_HINT_KEY, LINKS_SCOPE } from './auth-config';
 
 const REDIRECT_URI = window.location.origin + '/';
 
@@ -23,14 +23,17 @@ const msalConfig: Configuration = {
 };
 
 /**
- * Two consent tiers. Sign-in and all private-feed traffic use BASE_SCOPES —
+ * Three consent tiers. Sign-in and all private-feed traffic use BASE_SCOPES —
  * the minimal app-folder grant. Shared chats need whole-drive access
  * (createLink / cross-drive reads live outside the app folder), consented
  * incrementally the first time a user creates or joins a chat; solo users
- * never see the broader prompt.
+ * never see the broader prompt. Milkbox Pro adds the links tier: a token for
+ * Milkbox's own link service at mb.direct (not Graph), consented only when
+ * the user enters an upgrade code or turns Pro on.
  */
 const BASE_SCOPES = ['Files.ReadWrite.AppFolder', 'User.Read', 'offline_access'];
 const SHARE_SCOPES = ['Files.ReadWrite', 'User.Read', 'offline_access'];
+const LINKS_SCOPES = [LINKS_SCOPE];
 /**
  * The share tier's delta over the base tier — passed as extraScopesToConsent
  * on an invited sign-in so a first-time guest consents to everything in the
@@ -39,21 +42,25 @@ const SHARE_SCOPES = ['Files.ReadWrite', 'User.Read', 'offline_access'];
  */
 const SHARE_CONSENT_SCOPES = ['Files.ReadWrite'];
 
-export type TokenTier = 'base' | 'share';
+export type TokenTier = 'base' | 'share' | 'links';
+/** The tiers that are consented incrementally, after a user action. */
+export type ConsentTier = Exclude<TokenTier, 'base'>;
 
 function scopesFor(tier: TokenTier): string[] {
-  return tier === 'share' ? SHARE_SCOPES : BASE_SCOPES;
+  if (tier === 'share') return SHARE_SCOPES;
+  if (tier === 'links') return LINKS_SCOPES;
+  return BASE_SCOPES;
 }
 
 /**
- * Thrown when a share-tier token needs user interaction (never consented,
- * or consent revoked). Share-tier calls run from background polling, so they
- * must never auto-redirect — only an explicit user action converts this into
- * the consent flow.
+ * Thrown when a share- or links-tier token needs user interaction (never
+ * consented, or consent revoked). Those calls run from background polling
+ * too, so they must never auto-redirect — only an explicit user action
+ * converts this into the consent flow.
  */
 export class ConsentRequiredError extends Error {
-  constructor() {
-    super('OneDrive sharing consent required');
+  constructor(readonly tier: ConsentTier = 'share') {
+    super(tier === 'links' ? 'Milkbox Pro consent required' : 'OneDrive sharing consent required');
   }
 }
 
@@ -305,11 +312,11 @@ export async function getAccessToken(tier: TokenTier = 'base'): Promise<string> 
   /**
    * Interactive fallback when silent acquisition is exhausted. Base tier
    * redirects with the scopes that actually failed (redirecting with a
-   * different set would consent the wrong scopes and loop). Share tier never
-   * auto-redirects — see ConsentRequiredError.
+   * different set would consent the wrong scopes and loop). The consent
+   * tiers never auto-redirect — see ConsentRequiredError.
    */
   const interactive = async (): Promise<never> => {
-    if (tier === 'share') throw new ConsentRequiredError();
+    if (tier !== 'base') throw new ConsentRequiredError(tier);
     await msal.acquireTokenRedirect({ scopes, account });
     throw new Error('Redirecting for token…');
   };
@@ -350,33 +357,40 @@ export async function getAccessToken(tier: TokenTier = 'base'): Promise<string> 
 }
 
 /**
- * Whether the share tier can mint a token without interaction — used by the
- * UI to skip the consent interstitial for already-consented users.
+ * Whether a consent tier can mint a token without interaction — used by the
+ * UI to skip the consent interstitial for already-consented users. Talks to
+ * Microsoft at most, never to mb.direct.
  */
-export async function hasShareConsent(): Promise<boolean> {
+async function hasConsent(tier: ConsentTier): Promise<boolean> {
   if (!msalInstance) return false;
   const account = getAccount();
   if (!account) return false;
   try {
-    const result = await msalInstance.acquireTokenSilent({ scopes: scopesFor('share'), account });
+    const result = await msalInstance.acquireTokenSilent({ scopes: scopesFor(tier), account });
     return Boolean(result.accessToken);
   } catch {
     return false;
   }
 }
 
+export const hasShareConsent = (): Promise<boolean> => hasConsent('share');
+export const hasLinksConsent = (): Promise<boolean> => hasConsent('links');
+
 /**
- * Start the interactive consent round-trip for the share tier. The caller
+ * Start the interactive consent round-trip for a consent tier. The caller
  * must have persisted a pending action first (the redirect navigates away on
  * desktop; on iOS standalone it opens the in-app sheet instead — callers pair
  * this with the one-shot visibilitychange → initAuth(true) recovery pattern).
  */
-export async function requestShareConsent(): Promise<void> {
+async function requestConsent(tier: ConsentTier): Promise<void> {
   const msal = getMsal();
   const account = getAccount();
   if (!account) throw new Error('Not signed in');
-  await msal.acquireTokenRedirect({ scopes: scopesFor('share'), account });
+  await msal.acquireTokenRedirect({ scopes: scopesFor(tier), account });
 }
+
+export const requestShareConsent = (): Promise<void> => requestConsent('share');
+export const requestLinksConsent = (): Promise<void> => requestConsent('links');
 
 export function isSignedIn(): boolean {
   return getAccount() !== null;
