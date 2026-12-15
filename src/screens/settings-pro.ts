@@ -199,6 +199,26 @@ export function mountProSettings(panel: HTMLElement): ProSettingsApi {
   let nextCursor: string | null = null;
   /** Bumped by every reset of the list; a page load from before one is dropped. */
   let listGeneration = 0;
+  /**
+   * Codes revoked from this panel, with when. A list response read before
+   * the revoke committed still shows them revoked; once the service agrees,
+   * the entry goes.
+   */
+  const revokedHere = new Map<string, number>();
+
+  function withLocalRevokes(code: UpgradeCode): UpgradeCode {
+    const at = revokedHere.get(code.id);
+    if (at === undefined) return code;
+    if (code.status === 'revoked') {
+      revokedHere.delete(code.id);
+      return code;
+    }
+    return { ...code, status: 'revoked', revokedAt: at };
+  }
+
+  function codeRow(id: string): HTMLElement | null {
+    return adminBody.querySelector<HTMLElement>(`.settings-code-row[data-code-id="${CSS.escape(id)}"]`);
+  }
 
   /** Redraw the Pro section, keeping a code being typed and its focus. */
   function drawProBody(record: ProRecord | null): void {
@@ -233,6 +253,7 @@ export function mountProSettings(panel: HTMLElement): ProSettingsApi {
       shown = new Map();
       nextCursor = null;
       listGeneration++;
+      revokedHere.clear();
     }
   }
 
@@ -255,9 +276,10 @@ export function mountProSettings(panel: HTMLElement): ProSettingsApi {
     try {
       const page = await listCodes();
       if (generation !== listGeneration) return;
-      shown = new Map(page.codes.map(code => [code.id, code]));
-      list.innerHTML = page.codes.length
-        ? page.codes.map(codeRowHtml).join('')
+      const codes = page.codes.map(withLocalRevokes);
+      shown = new Map(codes.map(code => [code.id, code]));
+      list.innerHTML = codes.length
+        ? codes.map(codeRowHtml).join('')
         : '<li class="settings-hint">No codes yet.</li>';
       showMore(page.next);
     } catch (err) {
@@ -276,7 +298,7 @@ export function mountProSettings(panel: HTMLElement): ProSettingsApi {
     const page = await listCodes(nextCursor);
     // The list was reset while this page was loading: it belongs to the old one.
     if (generation !== listGeneration || !list.isConnected) return;
-    const fresh = page.codes.filter(code => !shown.has(code.id));
+    const fresh = page.codes.filter(code => !shown.has(code.id)).map(withLocalRevokes);
     for (const code of fresh) shown.set(code.id, code);
     list.insertAdjacentHTML('beforeend', fresh.map(codeRowHtml).join(''));
     showMore(page.next);
@@ -395,14 +417,16 @@ export function mountProSettings(panel: HTMLElement): ProSettingsApi {
       void run(button, async () => {
         await revokeCode(revokeId);
         showToast('Code revoked');
-        // Update the row where it is, so an older page stays open.
+        revokedHere.set(revokeId, Date.now());
+        // Update the row where it is now, so an older page stays open. The
+        // list may have been redrawn meanwhile, so find it again by id; any
+        // later redraw applies the revoke through withLocalRevokes.
         const code = shown.get(revokeId);
-        if (code && row) {
-          const revoked: UpgradeCode = { ...code, status: 'revoked', revokedAt: Date.now() };
+        const current = codeRow(revokeId);
+        if (code && current) {
+          const revoked = withLocalRevokes(code);
           shown.set(revokeId, revoked);
-          row.outerHTML = codeRowHtml(revoked);
-        } else {
-          await loadCodes();
+          current.outerHTML = codeRowHtml(revoked);
         }
       });
     }
@@ -415,11 +439,14 @@ export function mountProSettings(panel: HTMLElement): ProSettingsApi {
   return {
     onOpen() {
       void (async () => {
+        // Reload a list left from an earlier open now, alongside the status
+        // check rather than after it: a reload supersedes any older page,
+        // so it must come before "Show older codes" can be used, not after.
+        // A list paint() reveals is loaded there.
+        const listShown = !adminSection.hidden;
         await paint();
-        if (await getProRecord()) {
-          await refreshPro();
-          if (!adminSection.hidden) void loadCodes();
-        }
+        if (listShown && !adminSection.hidden) void loadCodes();
+        if (await getProRecord()) await refreshPro();
       })();
     },
     teardown() {
