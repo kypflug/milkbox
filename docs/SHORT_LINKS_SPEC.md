@@ -1,10 +1,8 @@
 # Spec: short links (Milkbox Pro)
 
-Status: draft, not implemented. Decisions taken 2026-12-14. Spikes S1, S2
-and S4 ran on 2026-12-14 and their results are folded in below (summary in
-"Spikes"). Anything still marked **spike** (S3, S5) is unverified Graph or
-Microsoft-account behaviour to settle before the code that depends on it is
-written.
+Status: draft, not implemented. Decisions taken 2026-12-14. All five spikes
+ran on 2026-12-14 and 2026-12-15, and their results are folded in below
+(summary in "Spikes").
 
 ## Summary
 
@@ -132,8 +130,8 @@ Milkbox users. They sign in to a **second, minimal app registration**,
   `openid email`. S4 asked for `profile` too and the consent screen listed
   "View your basic profile (name, picture, user name)" as well as "View your
   email address". `email` still arrives without `profile`, so the Worker
-  asks for less. **To confirm in the S3 session:** a never-consented account
-  sees only the email line.
+  asks for less. A never-consented account then sees two lines: "Sign you
+  in" and "View your email address".
 - Flow: `GET /<code>` (private, no session) → "This link is private. Sign in
   to open it." → `GET /auth/start?next=/<code>` sets a short-lived signed
   cookie holding `state` + `nonce` and redirects to the consumers authorize
@@ -234,7 +232,9 @@ Details:
     `*.svc.ms/transform/thumbnail` URL that serves the image itself at full
     resolution (3000×2000 in the test; re-encoded, so not the original
     bytes). It sends no `Cross-Origin-Resource-Policy`, so it works as an
-    `<img src>` on `mb.direct`. Once, in a browser signed in to Microsoft,
+    `<img src>` on `mb.direct`. The host varies by account
+    (`southcentralus1-medias.svc.ms`, `centralus1-mediap.svc.ms`). Once, in
+    a browser signed in to Microsoft,
     OneDrive answered `503` and the retry worked, so the preview retries
     once and then falls back to a plain file tile.
   - **PDFs:** the embed URL ends at OneDrive's embed viewer. Its final
@@ -245,9 +245,11 @@ Details:
     sends an anonymous visitor to a Microsoft sign-in, and `api.onedrive.com`
     and Graph `/shares` answer `401`. So the landing page has no Download
     button: "Open in OneDrive" goes to OneDrive's viewer, which has one.
-  - **Expiry:** `expirationDateTime` is accepted and enforced (a 3-minute
-    link showed OneDrive's expired-link page on time), on an account with
-    Microsoft 365. Milkbox doesn't use it (see below); expiry is the
+  - **Expiry and passwords need Microsoft 365.** With it,
+    `expirationDateTime` is accepted and enforced (a 3-minute link showed
+    OneDrive's expired-link page on time) and `password` works. On a free
+    account both are refused with `403 accessDenied`, while plain view and
+    embed links work. Milkbox uses neither (see below); expiry is the
     Worker's job.
   - **Revoking** (`DELETE …/permissions/{id}`) takes effect at once: a
     revoked embed URL fails with an error, and a revoked view link shows
@@ -264,13 +266,31 @@ Details:
     `adopted` and never deleted by Milkbox.
   - OneDrive's `expirationDateTime` is never set, since it would change the
     expiry of every link to the file, and of the owner's own.
-  - Private links don't share: `invite` makes a permission per person
-    (**S3** to confirm).
+  - Private links share in the same way: an invite's permission id is fixed
+    per person and file (S3), so two private links naming the same person
+    on one file hold the same permission, and the same `release` rule
+    covers them.
 - **OneDrive side of a private file link:** `POST /items/{id}/invite` with the
   named emails, `roles: ["read"]`, `requireSignIn: true`,
   `sendInvitation: false`. The Worker stores the returned link and one
-  permission id per email. **Spike S3:** personal-OneDrive behaviour of
-  invite, and what an un-invited or account-less visitor sees.
+  permission id per email. What S3 found:
+  - The call answers `200` with one permission per person. Its id is the
+    base64 of `i:0#.f|membership|<email>`, and `grantedToV2.user.id` is
+    the person's Graph id. OneDrive refuses `requireSignIn` and
+    `sendInvitation` both false, but takes this combination, and sends no
+    email.
+  - The returned `link.webUrl` is the file's ordinary `1drv.ms` address,
+    the same one the owner sees, not a secret token. Forwarding it gives
+    nothing away.
+  - The named account opens it in OneDrive's viewer, which has Download. A
+    signed-in account that wasn't named gets "This shared item isn't
+    available". A logged-out visitor is sent to a Microsoft sign-in.
+  - **An address with no Microsoft account fails:** `400 sharingFailed`
+    ("There was a problem sharing, please try again later"). The link
+    sheet invites before it creates anything, and an address that fails
+    this way stays on the sheet, marked "No Microsoft account for this
+    address", so the owner can fix or remove it. Text and URL private
+    links have no OneDrive half, so they accept any address.
 - **Why invite and not an anonymous link behind our gate:** the visitor ends
   up holding the OneDrive URL. With an anonymous link they could forward it
   and bypass the named list; with an invite, OneDrive refuses anyone else.
@@ -482,8 +502,13 @@ capped at 200 per account per day.
 
 **Scope of v1:** links for drops you wrote, in the private feed or in any
 chat. File links in chats work only where you're the host, since the file is
-in your drive. **Spike S5:** whether a guest can `createLink` on a host's
-item; until then, guests get no Link action on their own chat *file* drops.
+in your drive, and for guests too: S5 found that a guest who joined
+through the chat's edit link can make view and embed links on the host's
+file (`201`), that they work for strangers, and that the guest can delete
+them again (`204`, effective at once). The guest can also see every
+sharing permission on that file, as OneDrive already allows. So guests get
+the Link action on their own chat file drops, with the leave and removal
+rules under Lifecycle.
 
 ## Lifecycle
 
@@ -496,7 +521,9 @@ item; until then, guests get no Link action on their own chat *file* drops.
 | Link expires | The Worker refuses it from `expires_at` on (page: "This link has expired"); the daily cron marks it. The owner's client, on its next refresh, deletes expired links like a revoke, which releases their OneDrive permissions; from then on the code answers `410`. OneDrive's own expiry isn't used, because one OneDrive permission can serve several short links (S2). |
 | Pro ends | Links frozen (see above), or all disabled if the admin chose that when revoking. |
 | Admin takedown | `disabled_at` set; the page says "This link has been disabled". The owner sees it in Your links. |
-| Chat left or deleted | Your links to that chat's drops are deleted by the same path as a drop delete. |
+| Chat left | Your links to that chat's drops are deleted by the same path as a drop delete, and a guest's client releases their OneDrive permissions **before** giving up access, since afterwards it can't. |
+| Guest removed by the host | The guest can no longer reach those files, so the host's client, when it removes a member, also deletes the anonymous `view` and `embed` permissions on that member's file drops (it knows their author). The guest's client deletes the Worker rows when it next finds the chat gone. |
+| Chat deleted | The folder's deletion takes every OneDrive permission inside it with it; the Worker rows go as for a drop delete. |
 
 ## Abuse and safety
 
@@ -636,18 +663,19 @@ as nothing depends on being secret except the secrets themselves.
 ## Spikes
 
 Run from a dev-only console harness in the Milkbox dev build (not
-committed), signed in as a personal account with Microsoft 365, on files
-under `Apps/Milkbox/spikes/` (deleted afterwards). Every sharing link was
+committed), with two personal accounts: A with Microsoft 365, B on the free
+plan, as invitee and as chat guest. Probes used files under
+`Apps/Milkbox/spikes/`, deleted afterwards. Every sharing link was
 then fetched from a shell with no cookies, to see what a stranger gets.
 Tokens were decoded in the page, and only their claims were recorded.
 
 | # | Question | Blocks | Result |
 | --- | --- | --- | --- |
 | S1 | Custom-API token on an MSA: `iss`, `aud`, `scp`, `oid` present? `oid` ↔ Graph `/me` id? | Everything server-side | **Passed** 2026-12-14. See "Creators". |
-| S2 | `createLink` on an approot file under `Files.ReadWrite`: `view/anonymous` OK; `embed` still offered; embed → image/direct download; `expirationDateTime` without M365 | Public file links | **Passed, with design changes** 2026-12-14: one OneDrive link per file ("Shared permissions"), no direct download. Expiry and passwords without Microsoft 365: in the S3 session. |
-| S3 | `invite` on personal OneDrive with `requireSignIn` + `sendInvitation: false`: returned link, what un-invited and account-less visitors see, per-recipient permission ids | Private file links | Not run yet: needs the second account. |
+| S2 | `createLink` on an approot file under `Files.ReadWrite`: `view/anonymous` OK; `embed` still offered; embed → image/direct download; `expirationDateTime` without M365 | Public file links | **Passed, with design changes** 2026-12-14: one OneDrive link per file ("Shared permissions"), no direct download; expiry and passwords need Microsoft 365 (unused). |
+| S3 | `invite` on personal OneDrive with `requireSignIn` + `sendInvitation: false`: returned link, what un-invited and account-less visitors see, per-recipient permission ids | Private file links | **Passed** 2026-12-15, with one rule added: addresses without a Microsoft account are refused, and the sheet says so. |
 | S4 | `id_token` via `form_post` from the consumers endpoint carries `email` | Private links | **Passed** 2026-12-14. See "Visitors". |
-| S5 | Guest `createLink` on a host's chat file | Guest file links in chats | Not run yet: needs the second account. |
+| S5 | Guest `createLink` on a host's chat file | Guest file links in chats | **Passed** 2026-12-15. Guests get file links, with leave and removal rules (Lifecycle). |
 
 ## Implementation phases
 
@@ -720,8 +748,13 @@ Two personal accounts A (pro) and B, plus a logged-out browser:
     file A already shared from OneDrive with an "anyone" link keeps that
     link after A revokes Milkbox's.
 22. Visitor sign-in: a Microsoft `error` POST to `/auth/callback` shows the
-    retry page; a first-time visitor's consent screen asks only for the
-    email address.
+    retry page; a first-time visitor's consent screen asks only to sign in
+    and for the email address.
+23. A names an address with no Microsoft account on a private file link:
+    the sheet marks that address and creates nothing.
+24. B, a guest in A's chat, links B's own file drop: it opens logged out.
+    B leaves the chat: the link answers `410` and its OneDrive URL fails.
+    Again with A removing B instead of B leaving.
 
 ## Risks
 
@@ -749,5 +782,5 @@ Two personal accounts A (pro) and B, plus a logged-out browser:
 ## Open questions
 
 No product questions are open; every decision is in the table at the top.
-What remains is S3 and S5, which can still change how private and guest
-file links are built, though not what they do.
+The spikes are done. What's left before phase 1 is the claim rewrites it
+opens with, and the Cloudflare setup.
