@@ -92,6 +92,9 @@ export class HostOnlyError extends Error {
   }
 }
 
+/** OneDrive answered, but not with what it should have, so the answer isn't acted on. */
+export class OneDriveAnswerError extends Error {}
+
 /** Whether this scope's files are in the user's own OneDrive: the private feed's, or a chat's they host. */
 export async function ownsFiles(scopeId: string): Promise<boolean> {
   if (scopeId === 'private') return true;
@@ -222,9 +225,9 @@ async function recordMade(report: PermissionReport, made: Made[], created: Set<s
 
 /** An address visitors can be sent to: https, on OneDrive's own hosts. */
 function sharingUrl(value: unknown): string {
-  if (typeof value !== 'string') throw new Error('OneDrive returned no link');
+  if (typeof value !== 'string') throw new OneDriveAnswerError('OneDrive returned no link');
   const url = new URL(value);
-  if (url.protocol !== 'https:' || !ONEDRIVE_HOSTS.has(url.hostname)) throw new Error('OneDrive returned an unexpected link');
+  if (url.protocol !== 'https:' || !ONEDRIVE_HOSTS.has(url.hostname)) throw new OneDriveAnswerError('OneDrive returned an unexpected link');
   return url.href;
 }
 
@@ -264,7 +267,7 @@ async function createSharingLink(
   );
   const data = (await res.json()) as { id?: unknown; link?: { webUrl?: unknown; type?: unknown } };
   if (typeof data.id !== 'string' || !PERMISSION_ID.test(data.id)) {
-    throw new Error('createLink returned an unexpected permission');
+    throw new OneDriveAnswerError('createLink returned an unexpected permission');
   }
   return { made: { kind, id: data.id, isNew: res.status === 201 }, link: data.link };
 }
@@ -272,8 +275,10 @@ async function createSharingLink(
 /**
  * The ids of every permission the file has now. Only for a file in the
  * user's own OneDrive (ownsFiles): anyone else is shown only the ones that
- * apply to them. A list that can't be read to its end is an error, since
- * what's missing from it would pass for not being on the file.
+ * apply to them. A list that can't be read to its end, or with anything in
+ * it that isn't a permission with an id, is an error: what's missing would
+ * pass for not being on the file, and the owner's own invite for one this
+ * app made.
  */
 async function permissionIdsOn(base: string): Promise<Set<string>> {
   const ids = new Set<string>();
@@ -281,15 +286,20 @@ async function permissionIdsOn(base: string): Promise<Set<string>> {
   // A file has a handful; the pages are a guard, not an expectation.
   for (let page = 0; url && page < 10; page++) {
     const res = await graphFetch(url, undefined, 'share');
-    const data = (await res.json()) as { value?: Array<{ id?: unknown }>; '@odata.nextLink'?: unknown };
-    for (const permission of data.value ?? []) if (typeof permission.id === 'string') ids.add(permission.id);
+    const data = (await res.json()) as { value?: unknown; '@odata.nextLink'?: unknown } | null;
+    if (!Array.isArray(data?.value)) throw new OneDriveAnswerError('OneDrive returned an unexpected permissions page');
+    for (const permission of data.value as Array<{ id?: unknown } | null>) {
+      const id = permission?.id;
+      if (typeof id !== 'string' || !id) throw new OneDriveAnswerError('OneDrive returned a permission without an id');
+      ids.add(id);
+    }
     const next = data['@odata.nextLink'] ?? null;
     if (next !== null && !(typeof next === 'string' && next.startsWith(`${GRAPH_BASE}/`))) {
-      throw new Error('OneDrive returned an unexpected permissions page');
+      throw new OneDriveAnswerError('OneDrive returned an unexpected permissions page');
     }
     url = next;
   }
-  if (url) throw new Error('The file has too many permissions to list');
+  if (url) throw new OneDriveAnswerError('The file has too many permissions to list');
   return ids;
 }
 
@@ -327,7 +337,7 @@ async function invitePerson(
   const data = (await res.json()) as { value?: Array<{ id?: unknown; roles?: unknown; link?: { webUrl?: unknown } | null }> };
   const permission = data.value?.length === 1 ? data.value[0] : undefined;
   if (!permission || typeof permission.id !== 'string' || !PERMISSION_ID.test(permission.id)) {
-    throw new Error('invite returned an unexpected permission');
+    throw new OneDriveAnswerError('invite returned an unexpected permission');
   }
   const roles = permission.roles;
   return {
@@ -470,7 +480,7 @@ async function makePermissions(
       const { made: permission, link } = await createSharingLink(base, kind);
       made.push(permission);
       await recordMade(report, made, created);
-      if (link?.type !== kind) throw new Error('createLink returned another kind of link');
+      if (link?.type !== kind) throw new OneDriveAnswerError('createLink returned another kind of link');
       return sharingUrl(link.webUrl);
     };
     const viewUrl = await make('view');

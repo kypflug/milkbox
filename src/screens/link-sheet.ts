@@ -19,7 +19,7 @@ import { showToast } from '../components/toast';
 import { ConsentRequiredError, getUserEmail } from '../services/auth';
 import { startLinkConsent } from '../services/chat-flows';
 import { GraphHttpError } from '../services/graph';
-import { FileGoneError, HostOnlyError, InviteProblemError, ownsFiles } from '../services/link-sharing';
+import { FileGoneError, HostOnlyError, InviteProblemError, OneDriveAnswerError, ownsFiles } from '../services/link-sharing';
 import {
   checkLinkName,
   EMAIL,
@@ -111,6 +111,7 @@ export function describeLinkError(err: unknown): string {
         return `OneDrive won’t share with ${first}. If it’s your own address, you don’t need to name it.`;
     }
   }
+  if (err instanceof OneDriveAnswerError) return 'OneDrive sent an unexpected answer. Try again.';
   if (err instanceof GraphHttpError) return `OneDrive couldn’t share this file (error ${err.status}). Try again.`;
   if (err instanceof ConsentRequiredError) {
     return err.tier === 'links'

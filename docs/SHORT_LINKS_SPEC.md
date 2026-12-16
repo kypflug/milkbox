@@ -318,7 +318,9 @@ Details:
     for any failed create. OneDrive answers `200` whether or not the invite
     is new, so the client lists the file's permissions first, and one
     already there counts as found (`created: false`), like a `200` from
-    `createLink`. An answer with any role but `read` is refused. Each
+    `createLink`. A list that isn't whole, or has an entry without an id,
+    stops the create or change before anyone is invited: an invite missing
+    from it would pass for one Milkbox made. An answer with any role but `read` is refused. Each
     permission is recorded before the rest of OneDrive's answer is looked
     at, so nothing in it can leave an unrecorded invite behind.
   - The link goes to the address the invite came with. Graph promises one
@@ -338,7 +340,8 @@ Details:
     to their chat files and says why.
   - Deleting an invite that isn't there any more answers `400`, not `404`.
     The client then lists the file's permissions, if the file is in the
-    owner's OneDrive, and one that isn't listed counts as gone.
+    owner's OneDrive, and one that isn't listed counts as gone. If the list
+    can't be trusted, the permission stays listed, to try again.
 - **Why invite and not an anonymous link behind our gate:** the visitor ends
   up holding the OneDrive URL. With an anonymous link they could forward it
   and bypass the named list; with an invite, OneDrive refuses anyone else.
