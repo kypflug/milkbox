@@ -40,6 +40,22 @@ function notify(): void {
   for (const listener of listeners) listener();
 }
 
+/*
+ * How the mirror stays right with several tabs open:
+ *
+ * - A create or revoke bumps `rev` only after mb.direct has committed it.
+ *   So a refresh that read `rev` after the bump also lists after the commit,
+ *   and its list already has the change.
+ * - A refresh that read `rev` before the bump either writes first (and the
+ *   change is then applied on top of its list) or finds `rev` moved and
+ *   lists again. Its check and write hold the lock, so nothing lands between.
+ * - A create whose response arrives after another change (in any tab) can't
+ *   know whether that change was a revoke of this very link, so it re-lists.
+ *
+ * What's left heals at the next refresh (launch, focus, Settings): a tab
+ * closed between mb.direct committing and the mirror being written, and,
+ * in browsers without Web Locks, two tabs writing at once.
+ */
 interface Mirror {
   links: ShortLink[];
   /** Bumped by every create and revoke, in any tab. */
