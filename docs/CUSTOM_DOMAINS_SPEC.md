@@ -1,6 +1,8 @@
 # Spec: your own domain for short links (Milkbox Pro)
 
-Status: proposed 2026-12-16, nothing built. Builds on
+Status: proposed 2026-12-16. Names and links already made were decided that
+day (see "Decisions"). Nothing is built, and building stage 1 needs its own
+go-ahead once phase 4 has shipped. Builds on
 [SHORT_LINKS_SPEC.md](SHORT_LINKS_SPEC.md), through its phase 4.
 `example.link` stands for the personal domain everywhere in this file; the
 real one never goes in this repository.
@@ -23,9 +25,10 @@ The recommended design in four rules:
 
 1. **A link is one link with up to two addresses.** A link put on your
    domain opens at `example.link/<code>` and at `mb.direct/<code>`. Codes and
-   names stay in one shared pool.
-2. **Your domain opens only links you put on it.** Not other people's, and
-   not your own `mb.direct` links unless you say so.
+   names are one set, shared by both.
+2. **Your domain opens only links made for it.** Not other people's, and
+   not your own `mb.direct` links, including every link made before you had
+   the domain.
 3. **Sign-in only ever happens at `mb.direct`.** A private link on your
    domain forwards there. The personal domain has no API, no sign-in and no
    cookies.
@@ -34,12 +37,16 @@ The recommended design in four rules:
 
 ## Decisions
 
-| Question | Recommendation |
+The user decided the two rows marked **Decided** on 2026-12-16. The rest is
+this design's recommendation.
+
+| Question | Answer |
 | --- | --- |
+| Names | **Decided:** one set, shared between a personal domain and `mb.direct`. Names need at least 3 characters, and one taken on `mb.direct` isn't available. Separate names per domain stay a possible later addition. |
+| Links already made | **Decided:** only new links open on the personal domain. Links already made stay on `mb.direct` only, with no backfill. |
 | How does your domain reach the Worker? | A plain Worker **route** on its own zone, added in the dashboard. Not `wrangler.toml`, which is public. |
 | How do other people's? | Cloudflare for SaaS custom hostnames on the `mb.direct` zone (stage 2). |
-| Names | Shared with `mb.direct`. Separate names per domain can be added later without redoing anything. |
-| Which links open on the domain | Those with `links.host` set to it. New links by default; older ones by choice. |
+| Which links open on the domain | Those with `links.host` set to it when they're made: the default for new links, with `mb.direct` as the other choice. |
 | Private links | `example.link/<code>` answers `302` to `https://mb.direct/<code>`, which asks for sign-in. |
 | How many domains | One per account. |
 | When Pro ends | Links on the domain keep opening, like other frozen links. The owner can remove the domain but not add or change one. |
@@ -61,7 +68,7 @@ The recommended design in four rules:
 A host that is neither `mb.direct` nor an active domain gets `404` for
 everything. An unknown host is never treated as `mb.direct`.
 
-### Why a link has to be put on the domain
+### Why a link has to be made for the domain
 
 The simplest rule would be "all the owner's codes also open on their
 domain". It has a privacy hole. `mb.direct` pages never show who made a
@@ -69,8 +76,8 @@ link, but anyone holding `mb.direct/k7q2xm4p` could try
 `example.link/k7q2xm4p`. If it opens, the link belongs to whoever owns
 `example.link`.
 
-So each link records the domain it was put on, if any, and the domain
-answers `404` for the rest. Using the domain is a deliberate choice, made
+So each link records the domain it was made for, if any, and the domain
+answers `404` for the rest. That's also why links already made stay off it. Using the domain is a deliberate choice, made
 per link, with the domain as the default. A link on your domain is publicly
 yours at both addresses.
 
@@ -117,7 +124,7 @@ CREATE TABLE domains (
 CREATE UNIQUE INDEX one_owner_per_domain ON domains(host) WHERE verified_at IS NOT NULL;
 CREATE UNIQUE INDEX one_domain_per_account ON domains(owner);
 
-ALTER TABLE links ADD COLUMN host TEXT;          -- null: mb.direct only
+ALTER TABLE links ADD COLUMN host TEXT;          -- null: mb.direct only, as for every link already made
 ALTER TABLE retired_codes ADD COLUMN host TEXT;  -- so a revoked link answers 410 there too
 ```
 
@@ -148,11 +155,15 @@ WHERE links.code = ?1 AND links.host = ?2
   same links back. If someone else proves the domain later, the owner check
   keeps the old links closed.
 
-### Separate names per domain, if wanted later
+### Possible later additions
 
-With one pool, a name someone else took on `mb.direct` isn't free on your
-domain, and names need at least 3 characters, so `example.link/cv` can't be
-made. If that matters, add a table rather than change the key of `links`:
+Neither is planned. Both are additive, so leaving them out closes nothing
+off.
+
+**Separate names per domain.** With one set, a name someone else took on
+`mb.direct` isn't free on your domain, and names need at least 3 characters,
+so `example.link/cv` can't be made. If that ever matters, add a table rather
+than change the key of `links`:
 
 ```sql
 CREATE TABLE domain_names (
@@ -162,8 +173,10 @@ CREATE TABLE domain_names (
 ```
 
 The link gets a random code on `mb.direct`, and the name exists only on the
-domain, which looks here first. Names could then be 1 character long. This
-is additive, so choosing the shared pool now closes nothing off.
+domain, which looks here first. Names could then be 1 character long.
+
+**Putting older links on the domain.** It only means setting their `host`.
+Anyone holding one of those links could then tell it's yours.
 
 ## API
 
@@ -182,7 +195,6 @@ Stage 2:
 | --- | --- |
 | `PUT /api/domain` `{ host }` | Claim a domain → its state and the DNS records to add. Pro only, and one at a time: with a domain already there it's `409 domain-exists`. Counts toward the daily creates. |
 | `POST /api/domain/check` | Look at DNS and Cloudflare now → the state. Uses the names limiter. |
-| `POST /api/domain/links` | Put every link the account already has on the domain. |
 | `DELETE /api/domain` | Remove it. Always allowed, Pro or not. |
 | `GET /api/admin/domains` | Every domain, its state and its owner's name. |
 | `POST /api/admin/domains/:host/disable` `{ reason }` | Takedown: every path on the host shows the "disabled" page. |
@@ -213,15 +225,12 @@ Pro gains one line in stage 2, "Use your own domain".
 3. One status line: "Waiting for DNS", "Getting a certificate", "On", or
    "example.link isn't pointing at Milkbox any more. Your links still work
    at mb.direct."
-4. Once on, if there are older links: "Use it for your 12 older links too".
-   The note under it says that anyone with one of those links could then
-   tell it's yours.
-5. Remove, with: "Addresses on example.link stop working. The same links
+4. Remove, with: "Addresses on example.link stop working. The same links
    keep working at mb.direct."
 
-**Links already made** keep their `mb.direct` addresses, whatever you
-choose. Printed QR codes and sent messages aren't affected. In stage 1,
-putting older links on the domain is one optional SQL statement.
+**Links already made** stay on `mb.direct` only and don't open on the
+domain. Printed QR codes and sent messages aren't affected. To have a drop's
+link on the domain, make it another one.
 
 ## Ownership and lifecycle
 
@@ -379,12 +388,8 @@ links would open on it.
    FROM links WHERE code = 'your-code';
    ```
 
-   Optional, to put the links you've already made on the domain:
-
-   ```sql
-   UPDATE links SET host = 'example.link'
-   WHERE owner = (SELECT owner FROM domains WHERE host = 'example.link' AND verified_at IS NOT NULL);
-   ```
+   This only records the domain. The link you name, and every other link
+   already made, stays on `mb.direct` only.
 
 5. Move the app's pin as usual, and reload Milkbox.
 
@@ -444,7 +449,7 @@ behind it. A route is the better fit here only because of the points above.
 | **Pro users front it themselves** with a redirect at their registrar | The same problem unless the path names the domain (`mb.direct/~example.link/<code>`), visitors end up on `mb.direct`, and not every registrar's forwarding keeps paths or supports HTTPS. Worth keeping as the fallback for bare domains that Cloudflare for SaaS can't take. |
 | **A Workers Custom Domain** for your domain | Needs the domain in the public config, or a secret passed to every deploy plus a wider deploy token. One local `npm run deploy` without it might detach the domain. |
 | **Workers Custom Domains** for other people | Need their zone in your Cloudflare account. |
-| **Separate names per domain from the start** | Changing the key of `links` means rebuilding the table, and the live app identifies links by code alone. The later table above gets the same result additively. |
+| **Separate names per domain from the start** | Changing the key of `links` means rebuilding the table, and the live app identifies links by code alone. The table under "Possible later additions" would get the same result additively. |
 | **All the owner's codes open on their domain** | Lets anyone test whose `mb.direct` link they're holding. |
 | **A redirect URI per domain in Azure** | At most 100 for apps that take personal accounts, no wildcards, and a manual step per user. |
 | **Sign-in handed back to the personal domain** | Session theft by whoever controls the domain, as described above. |
@@ -477,8 +482,9 @@ Stage 1:
 
 1. A new link made with the domain selected opens at both addresses; Copy,
    Share and the QR code give `example.link`.
-2. A link made with `mb.direct/` selected, and one made by another account,
-   both answer `404` on `example.link`.
+2. A link of yours from before stage 1, one made with `mb.direct/` selected,
+   and one made by another account all answer `404` on `example.link` and
+   still open at `mb.direct`.
 3. A private link on the domain forwards to `mb.direct`, signs in there and
    opens. No `Set-Cookie` ever comes from `example.link`.
 4. Changing that link to public makes `example.link/<code>` open in place.
@@ -492,20 +498,22 @@ Stage 1:
 9. Deploy the Worker again: `example.link` still answers.
 10. Deleting the `domains` row makes `example.link` answer `404`, and the app
     shows `mb.direct` addresses after its next refresh.
-11. `git grep` finds the real domain nowhere.
+11. Names are one set: one taken on `mb.direct` is refused with either
+    address selected, and so is a 2-character name.
+12. `git grep` finds the real domain nowhere.
 
 Locally, `wrangler dev` has a `--host` option, which should let the personal
 site be tested without any DNS.
 
 Stage 2 adds:
 
-12. A claim without the `TXT` record never becomes active, even with the
+13. A claim without the `TXT` record never becomes active, even with the
     `CNAME` in place.
-13. A second account can claim the same domain but not take it without its own
+14. A second account can claim the same domain but not take it without its own
     `TXT`. With it, the domain moves and the first account's links don't open
     there.
-14. Pointing the domain elsewhere: the app says so within a day.
-15. Admin disable, Pro ending and erase behave as in the lifecycle table.
+15. Pointing the domain elsewhere: the app says so within a day.
+16. Admin disable, Pro ending and erase behave as in the lifecycle table.
 
 ## Sources
 
