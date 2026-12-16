@@ -117,7 +117,7 @@ function linkRowHtml(link: ShortLink): string {
         <span class="settings-code-status">${escapeHtml(linkActivity(link))}</span>
       </div>
       <button class="settings-button settings-button-danger settings-button-small" type="button"
-              data-link-revoke="${escapeAttr(link.code)}"${link.custom ? ' data-link-custom' : ''}>Revoke</button>
+              data-link-revoke="${escapeAttr(link.code)}" data-link-created="${link.createdAt}"${link.custom ? ' data-link-custom' : ''}>Revoke</button>
     </li>`;
 }
 
@@ -463,10 +463,12 @@ export function mountProSettings(panel: HTMLElement): ProSettingsApi {
 
     const linkCode = button.dataset.linkRevoke;
     if (linkCode) {
+      // The row's own link, by name and when it was made: a custom name can be made again.
+      const link = { code: linkCode, createdAt: Number(button.dataset.linkCreated) };
       if (!confirm(revokePrompt({ code: linkCode, custom: button.dataset.linkCustom !== undefined }))) return;
       void run(button, async () => {
         try {
-          await revokeLink(linkCode);
+          await revokeLink(link);
         } catch (err) {
           showToast(describeLinkError(err), 'error');
           return;

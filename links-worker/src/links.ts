@@ -282,26 +282,38 @@ export async function listLinks(request: Request, env: Env, creator: Creator): P
 // ─── revoke ───
 
 /**
- * DELETE /api/links/:code — the owner revokes a link, whether or not they're
- * still Pro. The code is retired. `release` lists the OneDrive permissions
- * the client should now remove: none until file links (phase 3). Revoking a
- * link already revoked by the same owner answers the same, so a retry after
- * a dropped response doesn't fail.
+ * DELETE /api/links/:code[?created=<createdAt>] — the owner revokes a link,
+ * whether or not they're still Pro. The code is retired. `release` lists the
+ * OneDrive permissions the client should now remove: none until file links
+ * (phase 3). Revoking a link already revoked by the same owner answers the
+ * same, so a retry after a dropped response doesn't fail.
+ *
+ * A custom name can be revoked and then made again by its owner, so
+ * `created` says which link the revoke is for: a later link with the same
+ * name is left alone, and the one meant counts as already revoked.
  */
-export async function deleteLink(env: Env, creator: Creator, rawCode: string): Promise<Response> {
+export async function deleteLink(env: Env, creator: Creator, rawCode: string, request: Request): Promise<Response> {
   const code = rawCode.toLowerCase();
   if (!CODE.test(code)) throw new HttpError(404, 'not-found');
+  const createdParam = new URL(request.url).searchParams.get('created');
+  if (createdParam !== null && !/^\d{1,16}$/.test(createdParam)) throw new HttpError(400, 'bad-created');
+  const created = createdParam === null ? null : Number(createdParam);
+  // ?4 is null without `created`, matching any link with this code.
+  const which = 'code = ?1 AND owner = ?2 AND (?4 IS NULL OR created_at = ?4)';
   const now = Date.now();
   const [, removed] = await env.DB.batch([
     env.DB.prepare(
       `INSERT OR REPLACE INTO retired_codes (code, owner, custom, retired_at)
-       SELECT code, owner, custom, ?3 FROM links WHERE code = ?1 AND owner = ?2`,
-    ).bind(code, creator.oid, now),
-    env.DB.prepare('DELETE FROM links WHERE code = ?1 AND owner = ?2').bind(code, creator.oid),
+       SELECT code, owner, custom, ?3 FROM links WHERE ${which}`,
+    ).bind(code, creator.oid, now, created),
+    env.DB.prepare(`DELETE FROM links WHERE ${which}`).bind(code, creator.oid, now, created),
   ]);
   if (!removed || removed.meta.changes === 0) {
-    const mine = await env.DB.prepare('SELECT 1 FROM retired_codes WHERE code = ?1 AND owner = ?2')
-      .bind(code, creator.oid)
+    const mine = await env.DB.prepare(
+      `SELECT 1 FROM retired_codes WHERE code = ?1 AND owner = ?2
+       UNION ALL SELECT 1 FROM links WHERE code = ?1 AND owner = ?2 AND ?3 IS NOT NULL`,
+    )
+      .bind(code, creator.oid, created)
       .first();
     if (!mine) throw new HttpError(404, 'not-found');
   }

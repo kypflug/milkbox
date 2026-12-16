@@ -335,9 +335,14 @@ export interface ReleasedPermission {
   permissionId: string;
 }
 
-export async function deleteShortLink(code: string): Promise<ReleasedPermission[]> {
-  if (!LINK_CODE.test(code)) throw new LinksShapeError('Not a link code');
-  const value = await linksFetch(`/api/links/${code}`, { method: 'DELETE' });
+/**
+ * Revoke one link. `createdAt` pins it: a custom name revoked and made again
+ * is a different link, which this leaves alone.
+ */
+export async function deleteShortLink(link: Pick<ShortLink, 'code' | 'createdAt'>): Promise<ReleasedPermission[]> {
+  if (!LINK_CODE.test(link.code)) throw new LinksShapeError('Not a link code');
+  if (!Number.isSafeInteger(link.createdAt) || link.createdAt < 0) throw new LinksShapeError('Not a link time');
+  const value = await linksFetch(`/api/links/${link.code}?created=${link.createdAt}`, { method: 'DELETE' });
   if (!isRecord(value) || !Array.isArray(value.release)) fail('revoke');
   return value.release.map(entry => {
     if (!isRecord(entry)) fail('revoke');

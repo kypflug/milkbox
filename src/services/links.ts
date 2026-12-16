@@ -146,7 +146,10 @@ export async function getLinkState(): Promise<LinkState> {
   for (const link of links) {
     if (!isLive(link, now)) continue;
     const key = dropKey(link.scopeId, link.dropId);
-    liveByDrop.set(key, [...(liveByDrop.get(key) ?? []), link]);
+    const group = liveByDrop.get(key);
+    // Appended in place: copying the group per link would be quadratic.
+    if (group) group.push(link);
+    else liveByDrop.set(key, [link]);
   }
   return { canLink: canMakeLinks(record), liveByDrop };
 }
@@ -220,12 +223,17 @@ export async function createLink(input: NewShortLink): Promise<ShortLink> {
   return link;
 }
 
+/** Whether two entries are the same link: a custom name made again is a new one. */
+export function sameLink(a: Pick<ShortLink, 'code' | 'createdAt'>, b: Pick<ShortLink, 'code' | 'createdAt'>): boolean {
+  return a.code === b.code && a.createdAt === b.createdAt;
+}
+
 /** Revoke a link: its address stops working at once and its code is retired. */
-export async function revokeLink(code: string): Promise<void> {
+export async function revokeLink(link: Pick<ShortLink, 'code' | 'createdAt'>): Promise<void> {
   // Phase 3: OneDrive permissions in the response's `release` list are
   // removed here. URL and text links have none.
-  await deleteShortLink(code);
-  await changeMirror(links => links.filter(link => link.code !== code));
+  await deleteShortLink(link);
+  await changeMirror(links => links.filter(other => !sameLink(other, link)));
 }
 
 /**

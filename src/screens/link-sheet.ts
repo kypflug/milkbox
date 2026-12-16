@@ -12,7 +12,7 @@ import QRCode from 'qrcode';
 import { showToast } from '../components/toast';
 import { ConsentRequiredError } from '../services/auth';
 import { checkLinkName, LinksHttpError, shortUrlFor, shortUrlLabel, type NameCheck, type ShortLink } from '../services/links-api';
-import { createLink, isLive, linksForDrop, onLinksChange, revokeLink } from '../services/links';
+import { createLink, isLive, linksForDrop, onLinksChange, revokeLink, sameLink } from '../services/links';
 import type { DropMeta } from '../types';
 import { escapeAttr, escapeHtml } from '../utils/storage';
 import { openModal } from './chat-sheets';
@@ -157,7 +157,8 @@ export function showLinkSheet(drop: DropMeta, scopeId: string): void {
           ${'share' in navigator ? `<button class="chat-modal-secondary link-row-button" type="button" data-link-action="share" data-code="${code}">Share</button>` : ''}
           <button class="chat-modal-secondary link-row-button" type="button" data-link-action="qr" data-code="${code}"
                   aria-pressed="${qrFor === link.code}">QR</button>
-          <button class="chat-modal-danger link-row-button" type="button" data-link-action="revoke" data-code="${code}">Revoke</button>
+          <button class="chat-modal-danger link-row-button" type="button" data-link-action="revoke" data-code="${code}"
+                  data-created="${link.createdAt}">Revoke</button>
         </div>
       </li>`;
   }
@@ -323,12 +324,13 @@ export function showLinkSheet(drop: DropMeta, scopeId: string): void {
         await showQr(qrFor === code ? null : code);
         break;
       case 'revoke': {
-        const link = links.find(other => other.code === code);
-        if (!confirm(revokePrompt(link ?? { code, custom: false }))) return;
+        // The row's own link: a custom name revoked and made again is a different one.
+        const link = links.find(other => other.code === code && String(other.createdAt) === button.dataset.created);
+        if (!link || !confirm(revokePrompt(link))) return;
         button.disabled = true;
         try {
-          await revokeLink(code);
-          links = links.filter(link => link.code !== code);
+          await revokeLink(link);
+          links = links.filter(other => !sameLink(other, link));
           draw();
           showToast('Link revoked');
         } catch (err) {

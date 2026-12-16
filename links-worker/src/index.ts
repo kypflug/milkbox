@@ -49,7 +49,7 @@ async function route(request: Request, env: Env, path: string): Promise<Response
   }
   const link = /^\/api\/links\/([^/]+)$/.exec(path);
   if (link?.[1]) {
-    if (method === 'DELETE') return deleteLink(env, creator, link[1]);
+    if (method === 'DELETE') return deleteLink(env, creator, link[1], request);
     throw new HttpError(405, 'method-not-allowed');
   }
   const name = /^\/api\/names\/([^/]+)$/.exec(path);
