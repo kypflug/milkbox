@@ -26,8 +26,9 @@ const msalConfig: Configuration = {
  * Three consent tiers. Sign-in and all private-feed traffic use BASE_SCOPES —
  * the minimal app-folder grant. Shared chats need whole-drive access
  * (createLink / cross-drive reads live outside the app folder), consented
- * incrementally the first time a user creates or joins a chat; solo users
- * never see the broader prompt. Milkbox Pro adds the links tier: a token for
+ * incrementally the first time a user creates or joins a chat, or makes a
+ * Pro short link to a file (createLink on the file); solo users who do
+ * neither never see the broader prompt. Milkbox Pro adds the links tier: a token for
  * Milkbox's own link service at mb.direct (not Graph), consented only when
  * the user enters an upgrade code or turns Pro on.
  */

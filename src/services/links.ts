@@ -7,8 +7,12 @@
  * Pro on: the mirror refreshes whenever the Pro record does (launch, focus,
  * opening Settings), and an account without that record has none.
  *
- * Phase 2 links are public URL and text links. A link holds a copy of its
- * drop as it was made; editing or deleting the drop doesn't change it yet.
+ * Links are public, to URL, text and file drops (phases 2 and 3). A link
+ * holds a copy of its drop as it was made; editing or deleting the drop
+ * doesn't change it yet. A file link also needs OneDrive sharing links on
+ * the file (link-sharing.ts): made before the link, and removed when no
+ * link uses them any more. Making, revoking and erasing go through there,
+ * under its lock.
  */
 
 import { onBroadcast, postBroadcast } from './broadcast';
@@ -22,6 +26,8 @@ import {
   type NewShortLink,
   type ShortLink,
 } from './links-api';
+import { createWithSharedFile, eraseWithReleases, FileGoneError, flushReleases, revokeWithReleases } from './link-sharing';
+import type { DropMeta } from '../types';
 import { getProRecord, onProChange, refreshPro, type ProRecord } from './pro';
 
 const LINKS_KEY = 'milkbox:links';
@@ -186,8 +192,9 @@ export function refreshLinks(): Promise<void> {
         // another refresh. Then the list isn't written, and it's read again.
         const started = (await readMirror()).gen;
         let links: ShortLink[];
+        let pendingReleases: number;
         try {
-          links = await listShortLinks();
+          ({ links, pendingReleases } = await listShortLinks());
         } catch (err) {
           console.debug('[Links] Refresh failed:', err instanceof Error ? err.message : err);
           return;
@@ -198,6 +205,8 @@ export function refreshLinks(): Promise<void> {
           return true;
         });
         if (!wrote) again = true;
+        // OneDrive sharing links waiting to be removed (see link-sharing.ts).
+        else void flushReleases(pendingReleases);
       } while (again);
     } finally {
       refreshing = null;
@@ -232,17 +241,55 @@ export async function createLink(input: NewShortLink): Promise<ShortLink> {
   return link;
 }
 
+/**
+ * A file or image drop's link: OneDrive's sharing links on the file first
+ * (the share tier: ConsentRequiredError until it's granted), then the link.
+ * If mb.direct doesn't make it, what this attempt made on OneDrive is
+ * removed again unless a link uses it, never what the owner made there.
+ */
+export async function createFileLink(drop: DropMeta, scopeId: string, name?: string): Promise<ShortLink> {
+  const file = drop.file;
+  if (!file?.path) throw new FileGoneError();
+  return createWithSharedFile({ scopeId, path: file.path, preview: drop.kind === 'image' }, shared =>
+    createLink({
+      kind: 'file',
+      dropId: drop.id,
+      scopeId,
+      attemptId: shared.attemptId,
+      ...(name ? { name } : {}),
+      file: {
+        name: file.name,
+        size: file.size,
+        // A file the browser couldn't type has none.
+        mime: file.mime || 'application/octet-stream',
+        driveId: shared.driveId,
+        // The item found at the drop's path, not the id in its JSON.
+        itemId: shared.itemId,
+        viewUrl: shared.viewUrl,
+        embedUrl: shared.embedUrl,
+        permissions: shared.permissions,
+      },
+      ...(drop.text?.trim() ? { text: drop.text } : {}),
+    }),
+  );
+}
+
 /** Whether two entries are the same link: a custom name made again is a new one. */
 export function sameLink(a: Pick<ShortLink, 'code' | 'createdAt'>, b: Pick<ShortLink, 'code' | 'createdAt'>): boolean {
   return a.code === b.code && a.createdAt === b.createdAt;
 }
 
-/** Revoke a link: its address stops working at once and its code is retired. */
+/**
+ * Revoke a link: its address stops working at once and its code is retired.
+ * A file link's OneDrive sharing links go too, unless another of the
+ * owner's links to the file still uses them.
+ */
 export async function revokeLink(link: Pick<ShortLink, 'code' | 'createdAt'>): Promise<void> {
-  // Phase 3: OneDrive permissions in the response's `release` list are
-  // removed here. URL and text links have none.
-  await deleteShortLink(link);
-  await changeMirror(links => links.filter(other => !sameLink(other, link)));
+  await revokeWithReleases(async () => {
+    const release = await deleteShortLink(link);
+    await changeMirror(links => links.filter(other => !sameLink(other, link)));
+    return release;
+  });
 }
 
 /**
@@ -250,9 +297,18 @@ export async function revokeLink(link: Pick<ShortLink, 'code' | 'createdAt'>): P
  * stays on: the redeemed code stays bound to the account.
  */
 export async function deleteAllLinks(): Promise<void> {
-  // Phase 3: each file link is revoked first, so its OneDrive permissions
-  // are released; erasing the account retires the rest.
-  await deleteMyData();
-  await changeMirror(() => []);
+  // File links are revoked one by one first, so their OneDrive links are
+  // removed while mb.direct still lists them, and confirmed: the erase's
+  // own answer is all there is of what it hands over, so it should be
+  // nothing but links made meanwhile.
+  await refreshLinks();
+  for (const link of await getLinks()) {
+    if (link.kind === 'file') await revokeLink(link);
+  }
+  await eraseWithReleases(async () => {
+    const release = await deleteMyData();
+    await changeMirror(() => []);
+    return release;
+  });
   await refreshPro();
 }

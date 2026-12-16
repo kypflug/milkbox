@@ -7,8 +7,9 @@
   client may ask for exactly two broader grants, each only through the
   incremental-consent flows in `src/services/auth.ts` after an explicit user
   action, never at sign-in, and never any other scope or credential:
-  - delegated `Files.ReadWrite` (share tier), for shared chats and, once
-    file short links ship, for a Pro user sharing a file with one;
+  - delegated `Files.ReadWrite` (share tier), for shared chats and for a
+    Pro user sharing a file with a short link (OneDrive `createLink`, and
+    removing those permissions again);
   - the `links` tier (`api://<CLIENT_ID>/links`), only after the user enters
     an upgrade code or turns Pro on in Settings.
 - The one server is the Milkbox Pro link service in `links-worker/`

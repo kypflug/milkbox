@@ -7,7 +7,7 @@
 import { canonicalCode, displayCode, hashCode, newCodeBody, ulid } from './codes';
 import { HttpError, json, noContent, readJsonObject } from './http';
 import type { Creator } from './jwt';
-import { eraseLinksStatements } from './links';
+import { ERASE_ALLOWED, ERASE_BLOCKED, ERASE_RELEASES, eraseLinksStatements, erasedReleases, removesReleases } from './links';
 import { entitlement, isAdmin, touchAccount } from './pro';
 
 const DAY_MS = 86_400_000;
@@ -29,18 +29,26 @@ export async function getMe(env: Env, creator: Creator): Promise<Response> {
 }
 
 /**
- * DELETE /api/me — erase the account: every link (its code retired, never
- * reissued) and the account row, in one transaction. A redeemed code stays
- * bound to the account id, so erasing data doesn't end Pro. The redeem and
- * create counters outlive this until their windows end, so erasing can't
- * reset a limit; the daily cron prunes them after that.
+ * DELETE /api/me[?release=1] — erase the account: every link (its code
+ * retired, never reissued) and the account row, in one transaction. Every
+ * OneDrive permission Milkbox made for its links joins the list of releases
+ * → `{ release }`, its first page, for the client to remove and confirm as
+ * after a revoke (see DELETE /api/links/:code). They stay listed until it
+ * does, at most 30 days. Without `release=1` (an app from before file links)
+ * it's refused while there are any. A redeemed code stays bound to the account id, so erasing data
+ * doesn't end Pro. The redeem and create counters outlive this until their
+ * windows end, so erasing can't reset a limit; the daily cron prunes them
+ * after that.
  */
-export async function deleteMe(env: Env, creator: Creator): Promise<Response> {
-  await env.DB.batch([
-    ...eraseLinksStatements(env, creator.oid, Date.now()),
-    env.DB.prepare('DELETE FROM accounts WHERE oid = ?1').bind(creator.oid),
+export async function deleteMe(request: Request, env: Env, creator: Creator): Promise<Response> {
+  const release = removesReleases(request);
+  const results = await env.DB.batch([
+    ...eraseLinksStatements(env, creator.oid, Date.now(), release),
+    env.DB.prepare(`DELETE FROM accounts WHERE oid = ?1 AND ${ERASE_ALLOWED}`).bind(creator.oid, release ? 1 : 0),
   ]);
-  return noContent();
+  const blocked = (results[ERASE_BLOCKED]?.results[0] as { blocked?: number } | undefined)?.blocked;
+  if (blocked) throw new HttpError(409, 'update-app');
+  return json({ release: erasedReleases(results[ERASE_RELEASES]?.results ?? []) });
 }
 
 /** Counters past their window are just account ids at rest. The daily cron

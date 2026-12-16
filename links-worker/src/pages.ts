@@ -1,7 +1,8 @@
 /**
  * The pages visitors see at mb.direct. They show nothing about who made a
  * link: no name, no email. Styles and the one script are the Worker's own
- * files under /_/ (public/_/), so the CSP allows nothing else.
+ * files under /_/ (public/_/), so the CSP allows nothing else, except a file
+ * page's image preview, which comes from OneDrive (see http.ts).
  */
 
 export function escapeHtml(value: string): string {
@@ -130,6 +131,81 @@ function linkify(text: string): string {
 
 function clip(value: string, max: number): string {
   return value.length > max ? `${value.slice(0, max - 1).trimEnd()}…` : value;
+}
+
+/** A sheet of paper, for a file's tile. */
+const FILE_ICON = `<svg viewBox="0 0 24 24" width="1em" height="1em" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M14 3H7a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h10a2 2 0 0 0 2-2V8z"/><path d="M14 3v5h5"/></svg>`;
+
+/** Plain names for common types; anything else goes by its extension. */
+const TYPE_NAMES: Record<string, string> = {
+  'application/pdf': 'PDF',
+  'application/zip': 'ZIP archive',
+  'application/msword': 'Word document',
+  'application/vnd.openxmlformats-officedocument.wordprocessingml.document': 'Word document',
+  'application/vnd.ms-excel': 'Excel workbook',
+  'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet': 'Excel workbook',
+  'application/vnd.ms-powerpoint': 'PowerPoint presentation',
+  'application/vnd.openxmlformats-officedocument.presentationml.presentation': 'PowerPoint presentation',
+  'text/plain': 'Text file',
+  'text/csv': 'CSV file',
+};
+
+function typeName(mime: string | null, name: string): string {
+  const known = mime ? TYPE_NAMES[mime] : undefined;
+  if (known) return known;
+  const extension = /\.([a-z0-9]{1,8})$/i.exec(name)?.[1]?.toUpperCase();
+  const family = mime?.split('/')[0];
+  const noun = family === 'image' ? 'image' : family === 'video' ? 'video' : family === 'audio' ? 'audio file' : 'file';
+  return extension ? `${extension} ${noun}` : noun.charAt(0).toUpperCase() + noun.slice(1);
+}
+
+/** 1.2 MB, as a file manager would put it (decimal units). */
+export function formatSize(bytes: number): string {
+  if (bytes < 1000) return bytes === 1 ? '1 byte' : `${bytes} bytes`;
+  const units = ['KB', 'MB', 'GB', 'TB'];
+  let value = bytes / 1000;
+  let unit = 0;
+  while (value >= 1000 && unit < units.length - 1) {
+    value /= 1000;
+    unit++;
+  }
+  return `${value < 10 ? value.toFixed(1) : Math.round(value)} ${units[unit]}`;
+}
+
+export interface FileLink {
+  name: string;
+  size: number | null;
+  mime: string | null;
+  caption: string | null;
+  /** OneDrive's view link: its viewer has Download. */
+  viewUrl: string;
+  /** OneDrive's embed link, for an image's preview. */
+  embedUrl: string | null;
+}
+
+/**
+ * A public file link: an image's preview, the file's name, type and size,
+ * its caption, and Open in OneDrive. There's no Download button here: an
+ * anonymous visitor can't download from OneDrive directly, only from its
+ * viewer. The preview retries once and then gives way to the tile below it.
+ */
+export function filePage(file: FileLink): string {
+  const what = [typeName(file.mime, file.name), file.size === null ? null : formatSize(file.size)].filter(Boolean).join(' · ');
+  const caption = file.caption?.trim() ? file.caption : null;
+  const preview = file.embedUrl
+    ? `<figure class="lp-preview" data-preview><img src="${escapeHtml(file.embedUrl)}" alt="${escapeHtml(file.name)}" data-preview-src="${escapeHtml(file.embedUrl)}" referrerpolicy="no-referrer"></figure>\n`
+    : '';
+  return shell({
+    title: clip(file.name, 80),
+    description: caption ? clip(caption.replace(/\s+/g, ' ').trim(), 200) : what,
+    script: Boolean(file.embedUrl),
+    body: `${preview}<div class="lp-file">
+<span class="lp-file-icon">${FILE_ICON}</span>
+<div class="lp-file-main"><span class="lp-file-name">${escapeHtml(file.name)}</span><span class="lp-file-meta">${escapeHtml(what)}</span></div>
+</div>
+${caption ? `<div class="lp-text lp-caption">${linkify(caption)}</div>\n` : ''}<div class="lp-actions"><a class="lp-button" href="${escapeHtml(file.viewUrl)}" rel="noopener noreferrer">Open in OneDrive</a></div>
+<p class="lp-note">OneDrive shows the file, with a Download button.</p>`,
+  });
 }
 
 /** A public text link: the text, whitespace kept, URLs linked, and Copy. */

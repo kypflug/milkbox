@@ -1,13 +1,22 @@
 /**
- * Short links, phase 2: public URL and text links. Create, list, revoke,
- * custom-name checks, and erasing an account's links. Every route here has
- * already passed CORS and creator-token validation.
+ * Short links: public URL, text and file links (phases 2 and 3). Create,
+ * list, revoke, custom-name checks, and erasing an account's links. Every
+ * route here has already passed CORS and creator-token validation.
+ *
+ * A file link points at OneDrive sharing links the owner's client made on
+ * the file (a view link, and for images an embed link for the preview).
+ * OneDrive keeps one of each per file, so links to the same file share them.
+ * `od_permissions` has a row for each (migration 0003): when no live link
+ * uses one any more it's released, and it stays on the account's list of
+ * releases until the owner's app has removed it from OneDrive and says so.
+ * Every change to that table is in the same transaction as the change to
+ * `links` it follows from. This Worker never calls Graph.
  *
  * The client builds a link's address from its code and its own idea of the
  * service's origin, so nothing here depends on the host a request came in on.
  */
 
-import { HttpError, json, readJsonObject } from './http';
+import { HttpError, json, noContent, readJsonObject } from './http';
 import type { Creator } from './jwt';
 import { nameProblem, newRandomCode } from './names';
 import { entitlement, touchAccount } from './pro';
@@ -25,7 +34,30 @@ const CREATE_BODY_MAX = MAX_TEXT * 6 + 8_192;
 const LINKS_PAGE = 500;
 const EXCERPT_CHARS = 200;
 
+/** As validate-drop.ts. */
+const MAX_FILE_NAME = 255;
+const MAX_MIME = 128;
+
 const DROP_ID = /^[0-7][0-9A-HJKMNP-TV-Z]{25}$/;
+/*
+ * OneDrive ids, which the client puts in Graph URLs. Room for shapes beyond
+ * today's, but nothing that could steer a URL: no slashes or percent signs,
+ * and never `.` or `..`, which a URL resolves as a path step.
+ */
+/** A personal OneDrive driveItem id: `<drive>!<n>`, or the newer `<drive>!s<hex>`. */
+const ITEM_ID = /^(?!\.{1,2}$)[A-Za-z0-9!._-]{1,200}$/;
+/** A drive id: hex for a personal drive. */
+const DRIVE_ID = /^(?!\.{1,2}$)[A-Za-z0-9!._-]{1,200}$/;
+/** View and embed permission ids are GUIDs. */
+const PERMISSION_ID = /^(?!\.{1,2}$)[A-Za-z0-9._=+-]{1,200}$/;
+/** A file link create's id, from the client (a UUID), so a report can cancel it. */
+const ATTEMPT_ID = /^[A-Za-z0-9-]{8,64}$/;
+/** The account's releases come a page at a time, oldest first: the client confirms a page and asks again. */
+const RELEASES_PAGE = 100;
+/** Released permissions an account may have waiting, past which a report is refused. */
+const RELEASES_MAX = 1_000;
+/** Where OneDrive's sharing links for personal accounts live. */
+const ONEDRIVE_HOSTS = new Set(['1drv.ms', 'onedrive.live.com']);
 const SCOPE_ID = /^(?:private|chat:[0-7][0-9A-HJKMNP-TV-Z]{25})$/;
 const CODE = /^[a-z0-9-]{3,32}$/;
 const CURSOR = /^(\d{1,16})\.([a-z0-9-]{3,32})$/;
@@ -47,6 +79,56 @@ interface LinkRow {
   frozen_at: number | null;
   disabled_at: number | null;
   disabled_reason: string | null;
+  file_name: string | null;
+  file_size: number | null;
+  file_mime: string | null;
+}
+
+/** One OneDrive permission a file link uses, as listed in its `od_permissions`. */
+interface LinkPermission {
+  permissionId: string;
+  kind: 'view' | 'embed';
+}
+
+/** A OneDrive permission for the client to remove, with where its file is. */
+interface Release {
+  scopeId: string;
+  /** A chat file's drive (the host's); null for the owner's own drive. */
+  driveId: string | null;
+  itemId: string;
+  permissionId: string;
+}
+
+interface ReleaseRow {
+  scope_id: string;
+  drive_id: string | null;
+  item_id: string;
+  permission_id: string;
+}
+
+function releaseView(row: ReleaseRow): Release {
+  return { scopeId: row.scope_id, driveId: row.drive_id, itemId: row.item_id, permissionId: row.permission_id };
+}
+
+/** The account's releases, a page of them: permissions no live link uses, until its app says they're gone from OneDrive. */
+function ledgerStatement(env: Env, owner: string): D1PreparedStatement {
+  return env.DB.prepare(
+    `SELECT scope_id, drive_id, item_id, permission_id FROM od_permissions
+     WHERE owner = ?1 AND released_at IS NOT NULL
+     ORDER BY released_at, item_id, permission_id LIMIT ?2`,
+  ).bind(owner, RELEASES_PAGE);
+}
+
+/**
+ * SQL: whether a live link of the row's owner, other than any with code
+ * `except` (a parameter), lists the `od_permissions` row's permission.
+ */
+function usedByLiveLink(except: string | null): string {
+  return `EXISTS (
+    SELECT 1 FROM links AS other, json_each(other.od_permissions) AS used
+    WHERE other.owner = od_permissions.owner AND other.od_item_id = od_permissions.item_id
+      ${except ? `AND other.code != ${except}` : ''}
+      AND json_extract(used.value, '$.permissionId') = od_permissions.permission_id)`;
 }
 
 /** What the owner sees of a link: everything but OneDrive's ids, with text cut to an excerpt. */
@@ -68,12 +150,13 @@ function linkView(row: LinkRow) {
     frozenAt: row.frozen_at,
     disabledAt: row.disabled_at,
     disabledReason: row.disabled_reason,
+    file: row.kind === 'file' ? { name: row.file_name, size: row.file_size, mime: row.file_mime } : null,
   };
 }
 
 const VIEW_COLUMNS = `code, custom, drop_id, scope_id, kind, visibility, target_url,
        substr(text, 1, ${EXCERPT_CHARS}) AS excerpt, created_at, updated_at, expires_at, opens,
-       last_opened_at, frozen_at, disabled_at, disabled_reason`;
+       last_opened_at, frozen_at, disabled_at, disabled_reason, file_name, file_size, file_mime`;
 const SELECT_VIEW = `SELECT ${VIEW_COLUMNS} FROM links`;
 
 async function requirePro(env: Env, creator: Creator): Promise<void> {
@@ -112,6 +195,78 @@ function checkText(value: unknown): string {
   return value;
 }
 
+/** A file drop's caption: optional, at most as long as a text drop. */
+function checkCaption(value: unknown): string | null {
+  if (value === undefined || value === null || value === '') return null;
+  if (typeof value !== 'string' || value.length > MAX_TEXT) throw new HttpError(400, 'bad-text');
+  return value.trim() ? value : null;
+}
+
+/** A OneDrive sharing link: https on OneDrive's own hosts, nothing else, so a file link can't send visitors elsewhere. */
+function checkOneDriveUrl(value: unknown): string {
+  if (typeof value !== 'string' || value.length === 0 || value.length > MAX_URL) throw new HttpError(400, 'bad-file');
+  let url: URL;
+  try {
+    url = new URL(value);
+  } catch {
+    throw new HttpError(400, 'bad-file');
+  }
+  if (url.protocol !== 'https:' || url.username || url.password || url.port || !ONEDRIVE_HOSTS.has(url.hostname)) {
+    throw new HttpError(400, 'bad-file');
+  }
+  if (url.href.length > MAX_URL) throw new HttpError(400, 'bad-file');
+  return url.href;
+}
+
+interface FileInput {
+  name: string;
+  size: number;
+  mime: string;
+  /** A chat file's drive (the host's); null for the owner's own drive. */
+  driveId: string | null;
+  itemId: string;
+  viewUrl: string;
+  embedUrl: string | null;
+  /**
+   * As the client got them: `created` is one Milkbox made (a 201), or one it
+   * had let go of and is using again; otherwise OneDrive already had it (a
+   * 200), made by another link or by the owner.
+   */
+  permissions: Array<LinkPermission & { created: boolean }>;
+}
+
+/**
+ * `file: { name, size, mime, driveId?, itemId, viewUrl, embedUrl?, permissions }`.
+ * One view permission, and an embed one exactly when there's an embed URL
+ * (images only: the preview).
+ */
+function checkFile(value: unknown): FileInput {
+  if (typeof value !== 'object' || value === null || Array.isArray(value)) throw new HttpError(400, 'bad-file');
+  const file = value as Record<string, unknown>;
+  const { name, size, mime, itemId } = file;
+  if (typeof name !== 'string' || name.trim().length === 0 || name.length > MAX_FILE_NAME) throw new HttpError(400, 'bad-file');
+  if (typeof size !== 'number' || !Number.isSafeInteger(size) || size < 0) throw new HttpError(400, 'bad-file');
+  if (typeof mime !== 'string' || mime.length > MAX_MIME || !/^[\w.+-]+\/[\w.+-]+$/.test(mime)) throw new HttpError(400, 'bad-file');
+  if (typeof itemId !== 'string' || !ITEM_ID.test(itemId)) throw new HttpError(400, 'bad-file');
+  const driveId = file.driveId === undefined || file.driveId === null ? null : file.driveId;
+  if (driveId !== null && (typeof driveId !== 'string' || !DRIVE_ID.test(driveId))) throw new HttpError(400, 'bad-file');
+  const viewUrl = checkOneDriveUrl(file.viewUrl);
+  const embedUrl = file.embedUrl === undefined || file.embedUrl === null ? null : checkOneDriveUrl(file.embedUrl);
+  if (embedUrl && !mime.toLowerCase().startsWith('image/')) throw new HttpError(400, 'bad-file');
+  if (!Array.isArray(file.permissions) || file.permissions.length > 2) throw new HttpError(400, 'bad-file');
+  const permissions = file.permissions.map((entry): FileInput['permissions'][number] => {
+    if (typeof entry !== 'object' || entry === null) throw new HttpError(400, 'bad-file');
+    const { permissionId, kind, created } = entry as Record<string, unknown>;
+    if (typeof permissionId !== 'string' || !PERMISSION_ID.test(permissionId)) throw new HttpError(400, 'bad-file');
+    if ((kind !== 'view' && kind !== 'embed') || typeof created !== 'boolean') throw new HttpError(400, 'bad-file');
+    return { permissionId, kind, created };
+  });
+  const kinds = permissions.map(p => p.kind).sort().join();
+  if (kinds !== (embedUrl ? 'embed,view' : 'view')) throw new HttpError(400, 'bad-file');
+  if (new Set(permissions.map(p => p.permissionId)).size !== permissions.length) throw new HttpError(400, 'bad-file');
+  return { name, size, mime: mime.toLowerCase(), driveId, itemId, viewUrl, embedUrl, permissions };
+}
+
 /** Lower-cased and checked, or a 400 that says why. */
 function checkName(value: unknown): string {
   if (typeof value !== 'string') throw new HttpError(400, 'bad-name');
@@ -143,24 +298,100 @@ interface NewLink {
   owner: string;
   dropId: string;
   scopeId: string;
-  kind: 'url' | 'text';
+  kind: 'url' | 'text' | 'file';
+  /** URL: the destination. File: OneDrive's view link. */
   target: string | null;
+  /** Text: the body. File: the caption. */
   text: string | null;
+  file: (Omit<FileInput, 'viewUrl'> & { scopeId: string }) | null;
+  /** A file link's create (see link_attempts); null for other kinds. */
+  attemptId: string | null;
   now: number;
 }
 
 /**
- * The insert, refused (no row) while the code is retired. It returns the
- * row it wrote, so the reply is this link: a lookup by code afterwards could
- * find a different one if the name were revoked and made again meanwhile.
+ * The insert, refused (no row) while the code is retired, or once the
+ * create's attempt is known (cancelled by a report, or already made). It
+ * returns the row it wrote, so the reply is this link: a lookup by code
+ * afterwards could find a different one if the name were revoked and made
+ * again meanwhile.
  */
 function insertLink(env: Env, code: string, custom: boolean, link: NewLink): D1PreparedStatement {
   return env.DB.prepare(
-    `INSERT INTO links (code, custom, owner, drop_id, scope_id, kind, visibility, target_url, text, created_at, updated_at)
-     SELECT ?1, ?2, ?3, ?4, ?5, ?6, 'public', ?7, ?8, ?9, ?9
+    `INSERT INTO links (code, custom, owner, drop_id, scope_id, kind, visibility, target_url, text, created_at, updated_at,
+                        embed_url, file_name, file_size, file_mime, od_item_id, od_permissions)
+     SELECT ?1, ?2, ?3, ?4, ?5, ?6, 'public', ?7, ?8, ?9, ?9, ?10, ?11, ?12, ?13, ?14, ?15
      WHERE NOT EXISTS (SELECT 1 FROM retired_codes WHERE code = ?1)
+       AND NOT EXISTS (SELECT 1 FROM link_attempts WHERE owner = ?3 AND attempt_id = ?16)
      RETURNING ${VIEW_COLUMNS}`,
-  ).bind(code, custom ? 1 : 0, link.owner, link.dropId, link.scopeId, link.kind, link.target, link.text, link.now);
+  ).bind(
+    code,
+    custom ? 1 : 0,
+    link.owner,
+    link.dropId,
+    link.scopeId,
+    link.kind,
+    link.target,
+    link.text,
+    link.now,
+    link.file?.embedUrl ?? null,
+    link.file?.name ?? null,
+    link.file?.size ?? null,
+    link.file?.mime ?? null,
+    link.file?.itemId ?? null,
+    link.file ? JSON.stringify(link.file.permissions.map(({ permissionId, kind }) => ({ permissionId, kind }))) : null,
+    link.attemptId,
+  );
+}
+
+/**
+ * A new file link's permissions, in the same transaction as its insert and
+ * only if that wrote the link. A permission on the account's list of
+ * releases is taken back, and one Milkbox made stops being adopted however
+ * the links that use it came: so two links made at once to the same file
+ * agree, whichever is recorded first. One OneDrive already had that no row
+ * knows was made by the owner in OneDrive: adopted.
+ */
+function permissionStatements(env: Env, code: string, link: NewLink): D1PreparedStatement[] {
+  const file = link.file;
+  if (!file) return [];
+  const attempt = env.DB.prepare(
+    `INSERT INTO link_attempts (owner, attempt_id, state, at)
+     SELECT ?1, ?2, 'made', ?3
+     WHERE ?2 IS NOT NULL AND EXISTS (SELECT 1 FROM links WHERE code = ?4 AND owner = ?1 AND created_at = ?3)
+     ON CONFLICT (owner, attempt_id) DO NOTHING`,
+  ).bind(link.owner, link.attemptId, link.now, code);
+  const permissions = file.permissions.map(permission =>
+    env.DB.prepare(
+      `INSERT INTO od_permissions (owner, item_id, permission_id, scope_id, drive_id, adopted, released_at)
+       SELECT ?1, ?2, ?3, ?4, ?5, ?6, NULL
+       WHERE EXISTS (SELECT 1 FROM links WHERE code = ?7 AND owner = ?1 AND created_at = ?8)
+       ON CONFLICT (owner, item_id, permission_id) DO UPDATE SET
+         adopted = min(od_permissions.adopted, excluded.adopted),
+         released_at = NULL,
+         scope_id = excluded.scope_id,
+         drive_id = excluded.drive_id`,
+    ).bind(
+      link.owner,
+      file.itemId,
+      permission.permissionId,
+      file.scopeId,
+      file.driveId,
+      permission.created ? 0 : 1,
+      code,
+      link.now,
+    ),
+  );
+  return [...permissions, attempt];
+}
+
+/** Whether this create's attempt was cancelled (or used) before it arrived: refused, not retried. */
+async function attemptTaken(env: Env, link: NewLink): Promise<boolean> {
+  if (!link.attemptId) return false;
+  const row = await env.DB.prepare('SELECT 1 FROM link_attempts WHERE owner = ?1 AND attempt_id = ?2')
+    .bind(link.owner, link.attemptId)
+    .first();
+  return row !== null;
 }
 
 function isUniqueViolation(err: unknown): boolean {
@@ -172,8 +403,10 @@ async function insertRandom(env: Env, link: NewLink): Promise<LinkRow> {
   for (let attempt = 0; attempt < 5; attempt++) {
     const code = newRandomCode();
     try {
-      const row = await insertLink(env, code, false, link).first<LinkRow>();
+      const [inserted] = await env.DB.batch<LinkRow>([insertLink(env, code, false, link), ...permissionStatements(env, code, link)]);
+      const row = inserted?.results[0];
       if (row) return row;
+      if (await attemptTaken(env, link)) throw new HttpError(409, 'attempt-cancelled');
     } catch (err) {
       if (!isUniqueViolation(err)) throw err;
     }
@@ -202,24 +435,28 @@ async function insertNamed(env: Env, name: string, link: NewLink): Promise<LinkR
         ]
       : []),
     insertLink(env, name, true, link),
+    ...permissionStatements(env, name, link),
   ];
+  const inserted = retired ? 1 : 0;
   let row: LinkRow | undefined;
   try {
     const results = await env.DB.batch<LinkRow>(statements);
-    row = results.at(-1)?.results[0];
+    row = results[inserted]?.results[0];
   } catch (err) {
     if (isUniqueViolation(err)) throw new HttpError(409, 'name-taken');
     throw err;
   }
+  if (!row && (await attemptTaken(env, link))) throw new HttpError(409, 'attempt-cancelled');
   // Someone else's hold appeared between the read and the batch.
   if (!row) throw new HttpError(409, 'name-held');
   return row;
 }
 
 /**
- * POST /api/links { kind, visibility, dropId, scopeId, name?, url | text }
- * → 201 with the link. Phase 2 makes public URL and text links; file and
- * private links are refused as `unsupported` until their phases.
+ * POST /api/links { kind, visibility, dropId, scopeId, name?, url | text | file, text? }
+ * → 201 with the link. URL, text and file links (phases 2 and 3), public
+ * only: private links are refused as `unsupported` until phase 4. A file
+ * link's `text` is its caption.
  */
 export async function createLink(request: Request, env: Env, creator: Creator): Promise<Response> {
   await requirePro(env, creator);
@@ -227,27 +464,48 @@ export async function createLink(request: Request, env: Env, creator: Creator): 
   const now = Date.now();
 
   const kind = body.kind;
-  if (kind === 'file') throw new HttpError(400, 'unsupported');
-  if (kind !== 'url' && kind !== 'text') throw new HttpError(400, 'bad-kind');
+  if (kind !== 'url' && kind !== 'text' && kind !== 'file') throw new HttpError(400, 'bad-kind');
   if (body.visibility === 'private') throw new HttpError(400, 'unsupported');
   if (body.visibility !== 'public') throw new HttpError(400, 'bad-visibility');
   if (typeof body.dropId !== 'string' || !DROP_ID.test(body.dropId)) throw new HttpError(400, 'bad-drop');
   if (typeof body.scopeId !== 'string' || !SCOPE_ID.test(body.scopeId)) throw new HttpError(400, 'bad-scope');
 
+  const file = kind === 'file' ? checkFile(body.file) : null;
   const link: NewLink = {
     owner: creator.oid,
     dropId: body.dropId,
     scopeId: body.scopeId,
     kind,
-    target: kind === 'url' ? checkTarget(body.url, request) : null,
-    text: kind === 'text' ? checkText(body.text) : null,
+    target: kind === 'url' ? checkTarget(body.url, request) : file ? file.viewUrl : null,
+    text: kind === 'text' ? checkText(body.text) : kind === 'file' ? checkCaption(body.text) : null,
+    file: null,
+    attemptId: null,
     now,
   };
+  if (file) {
+    if (typeof body.attemptId !== 'string' || !ATTEMPT_ID.test(body.attemptId)) throw new HttpError(400, 'bad-file');
+    link.attemptId = body.attemptId;
+  }
   const name = body.name === undefined || body.name === null || body.name === '' ? null : checkName(body.name);
 
   // Counted before the insert, so failed tries (a taken name) count too.
   if ((await countCreate(env, creator.oid, now)) > CREATES_PER_WINDOW) throw new HttpError(429, 'too-many-links');
   await touchAccount(env, creator);
+  if (file) {
+    // A chat file is in the host's drive, which the owner's app names; the
+    // owner's own is just theirs.
+    if ((link.scopeId === 'private') !== (file.driveId === null)) throw new HttpError(400, 'bad-file');
+    link.file = {
+      scopeId: link.scopeId,
+      driveId: file.driveId,
+      itemId: file.itemId,
+      name: file.name,
+      size: file.size,
+      mime: file.mime,
+      embedUrl: file.embedUrl,
+      permissions: file.permissions,
+    };
+  }
   const row = name ? await insertNamed(env, name, link) : await insertRandom(env, link);
   return json(linkView(row), 201);
 }
@@ -275,20 +533,55 @@ export async function listLinks(request: Request, env: Env, creator: Creator): P
   const { results } = await statement.all<LinkRow>();
   const page = results.slice(0, LINKS_PAGE);
   const last = page.at(-1);
+  // With the first page, how many OneDrive permissions wait on the app to
+  // remove them, so it asks for the list only when there are some.
+  const pending = cursor
+    ? null
+    : await env.DB.prepare('SELECT count(*) AS n FROM od_permissions WHERE owner = ?1 AND released_at IS NOT NULL')
+        .bind(creator.oid)
+        .first<{ n: number }>();
   return json({
     links: page.map(linkView),
     next: results.length > LINKS_PAGE && last ? `${last.created_at}.${last.code}` : null,
+    ...(pending ? { pendingReleases: pending.n } : {}),
   });
 }
 
 // ─── revoke ───
 
 /**
- * DELETE /api/links/:code[?created=<createdAt>] — the owner revokes a link,
- * whether or not they're still Pro. The code is retired. `release` lists the
- * OneDrive permissions the client should now remove: none until file links
- * (phase 3). Revoking a link already revoked by the same owner answers the
- * same, so a retry after a dropped response doesn't fail.
+ * Whether the client removes released OneDrive permissions (`release=1`).
+ * Apps from before file links don't, so they may not revoke or erase one:
+ * its public OneDrive link would stay on the file.
+ */
+export function removesReleases(request: Request): boolean {
+  return new URL(request.url).searchParams.get('release') === '1';
+}
+
+/**
+ * SQL: the link a revoke means, as `links`. ?1 code, ?2 owner, ?4 its
+ * createdAt or null for any, ?5 1 when the client removes released
+ * permissions (an older app can't revoke a file link).
+ */
+const REVOKED = `links.code = ?1 AND links.owner = ?2 AND (?4 IS NULL OR links.created_at = ?4)
+  AND (?5 = 1 OR links.kind != 'file')`;
+
+/** SQL: the revoked link lists the `od_permissions` row's permission. */
+const LISTED_BY_REVOKED = `EXISTS (
+  SELECT 1 FROM links, json_each(links.od_permissions) AS listed
+  WHERE ${REVOKED} AND links.od_item_id = od_permissions.item_id
+    AND json_extract(listed.value, '$.permissionId') = od_permissions.permission_id)`;
+
+/**
+ * DELETE /api/links/:code[?created=<createdAt>][&release=1] — the owner
+ * revokes a link, whether or not they're still Pro. The code is retired.
+ * `release` is the account's list of releases: the OneDrive permissions no
+ * live link uses any more, for the client to remove (and then confirm, at
+ * POST /api/releases/done). A file link's permissions join it when no other
+ * live link of the owner uses them, unless the owner made them in OneDrive.
+ *
+ * Revoking a link already revoked by the same owner answers the same, so a
+ * retry after a dropped response neither fails nor loses the list.
  *
  * A custom name can be revoked and then made again by its owner, so
  * `created` says which link the revoke is for: a later link with the same
@@ -300,17 +593,42 @@ export async function deleteLink(env: Env, creator: Creator, rawCode: string, re
   const createdParam = new URL(request.url).searchParams.get('created');
   if (createdParam !== null && !/^\d{1,16}$/.test(createdParam)) throw new HttpError(400, 'bad-created');
   const created = createdParam === null ? null : Number(createdParam);
-  // ?4 is null without `created`, matching any link with this code.
-  const which = 'code = ?1 AND owner = ?2 AND (?4 IS NULL OR created_at = ?4)';
+  const release = removesReleases(request) ? 1 : 0;
   const now = Date.now();
-  const [, removed] = await env.DB.batch([
-    env.DB.prepare(
-      `INSERT OR REPLACE INTO retired_codes (code, owner, custom, retired_at)
-       SELECT code, owner, custom, ?3 FROM links WHERE ${which}`,
-    ).bind(code, creator.oid, now, created),
-    env.DB.prepare(`DELETE FROM links WHERE ${which}`).bind(code, creator.oid, now, created),
+  const bind = (statement: D1PreparedStatement) => statement.bind(code, creator.oid, now, created, release);
+  // One transaction: the permissions are released (or forgotten, if
+  // adopted) while the link still lists them, and only those no other live
+  // link lists; then the code is retired and the link deleted.
+  const results = await env.DB.batch([
+    bind(
+      env.DB.prepare(
+        `UPDATE od_permissions SET released_at = ?3
+         WHERE owner = ?2 AND adopted = 0 AND released_at IS NULL
+           AND ${LISTED_BY_REVOKED} AND NOT ${usedByLiveLink('?1')}`,
+      ),
+    ),
+    bind(
+      env.DB.prepare(
+        `DELETE FROM od_permissions WHERE owner = ?2 AND adopted = 1 AND ${LISTED_BY_REVOKED} AND NOT ${usedByLiveLink('?1')}`,
+      ),
+    ),
+    bind(
+      env.DB.prepare(
+        `INSERT OR REPLACE INTO retired_codes (code, owner, custom, retired_at)
+         SELECT code, owner, custom, ?3 FROM links WHERE ${REVOKED}`,
+      ),
+    ),
+    bind(env.DB.prepare(`DELETE FROM links WHERE ${REVOKED}`)),
+    ledgerStatement(env, creator.oid),
   ]);
+  const removed = results[3];
   if (!removed || removed.meta.changes === 0) {
+    const live = await env.DB.prepare(
+      'SELECT kind FROM links WHERE code = ?1 AND owner = ?2 AND (?3 IS NULL OR created_at = ?3)',
+    )
+      .bind(code, creator.oid, created)
+      .first<{ kind: string }>();
+    if (live?.kind === 'file' && !release) throw new HttpError(409, 'update-app');
     const mine = await env.DB.prepare(
       `SELECT 1 FROM retired_codes WHERE code = ?1 AND owner = ?2
        UNION ALL SELECT 1 FROM links WHERE code = ?1 AND owner = ?2 AND ?3 IS NOT NULL`,
@@ -319,7 +637,95 @@ export async function deleteLink(env: Env, creator: Creator, rawCode: string, re
       .first();
     if (!mine) throw new HttpError(404, 'not-found');
   }
-  return json({ release: [] });
+  return json({ release: ((results[4]?.results ?? []) as ReleaseRow[]).map(releaseView) });
+}
+
+// ─── releases ───
+
+/** GET /api/releases → { release }: the OneDrive permissions waiting on the app to remove them. */
+export async function listReleases(env: Env, creator: Creator): Promise<Response> {
+  const { results } = await ledgerStatement(env, creator.oid).all<ReleaseRow>();
+  return json({ release: results.map(releaseView) });
+}
+
+const CONFIRM_MAX = 100;
+
+/**
+ * POST /api/releases/done { release: [{ itemId, permissionId }] } — the app
+ * removed these from OneDrive (or found them gone): off the list. One a new
+ * link has taken back meanwhile isn't released any more, and stays.
+ */
+export async function confirmReleases(request: Request, env: Env, creator: Creator): Promise<Response> {
+  // A full batch of the longest ids allowed, with room to spare.
+  const body = await readJsonObject(request, CONFIRM_MAX * 512);
+  if (!Array.isArray(body.release) || body.release.length === 0 || body.release.length > CONFIRM_MAX) {
+    throw new HttpError(400, 'bad-release');
+  }
+  const statements = body.release.map(entry => {
+    if (typeof entry !== 'object' || entry === null) throw new HttpError(400, 'bad-release');
+    const { itemId, permissionId } = entry as Record<string, unknown>;
+    if (typeof itemId !== 'string' || !ITEM_ID.test(itemId)) throw new HttpError(400, 'bad-release');
+    if (typeof permissionId !== 'string' || !PERMISSION_ID.test(permissionId)) throw new HttpError(400, 'bad-release');
+    return env.DB.prepare(
+      'DELETE FROM od_permissions WHERE owner = ?1 AND item_id = ?2 AND permission_id = ?3 AND released_at IS NOT NULL',
+    ).bind(creator.oid, itemId, permissionId);
+  });
+  await env.DB.batch(statements);
+  return noContent();
+}
+
+/**
+ * POST /api/releases { attemptId, scopeId, driveId?, itemId, permissionIds (0–2) }
+ * — the app made these permissions for a create (`attemptId`) mb.direct may
+ * not have recorded: it was refused, or its answer was lost. In one
+ * transaction the attempt is cancelled, so if that create is still on its
+ * way it's refused when it lands; the permissions are marked Milkbox's
+ * (never adopted); and any no live link uses join the list of releases →
+ * { release }. A link that was recorded after all keeps them.
+ *
+ * No Pro needed (an account that just lost it still cleans up), but each
+ * report counts toward the daily create limit, as the create it follows did,
+ * and an account with RELEASES_MAX waiting is refused until it removes some.
+ */
+export async function reportPermissions(request: Request, env: Env, creator: Creator): Promise<Response> {
+  const body = await readJsonObject(request);
+  const { attemptId, scopeId, itemId, permissionIds } = body;
+  if (typeof attemptId !== 'string' || !ATTEMPT_ID.test(attemptId)) throw new HttpError(400, 'bad-attempt');
+  const driveId = body.driveId === undefined || body.driveId === null ? null : body.driveId;
+  if (typeof scopeId !== 'string' || !SCOPE_ID.test(scopeId)) throw new HttpError(400, 'bad-scope');
+  if (driveId !== null && (typeof driveId !== 'string' || !DRIVE_ID.test(driveId))) throw new HttpError(400, 'bad-file');
+  if ((scopeId === 'private') !== (driveId === null)) throw new HttpError(400, 'bad-file');
+  if (typeof itemId !== 'string' || !ITEM_ID.test(itemId)) throw new HttpError(400, 'bad-file');
+  // None: an attempt whose permissions a later one took over, cancelled all the same.
+  if (!Array.isArray(permissionIds) || permissionIds.length > 2) throw new HttpError(400, 'bad-file');
+  for (const id of permissionIds) {
+    if (typeof id !== 'string' || !PERMISSION_ID.test(id)) throw new HttpError(400, 'bad-file');
+  }
+  const now = Date.now();
+  if ((await countCreate(env, creator.oid, now)) > CREATES_PER_WINDOW) throw new HttpError(429, 'too-many-links');
+  const waiting = await env.DB.prepare(
+    'SELECT count(*) AS n FROM od_permissions WHERE owner = ?1 AND released_at IS NOT NULL',
+  )
+    .bind(creator.oid)
+    .first<{ n: number }>();
+  if ((waiting?.n ?? 0) >= RELEASES_MAX) throw new HttpError(429, 'too-many-releases');
+  const cancel = env.DB.prepare(
+    `INSERT INTO link_attempts (owner, attempt_id, state, at) VALUES (?1, ?2, 'cancelled', ?3)
+     ON CONFLICT (owner, attempt_id) DO NOTHING`,
+  ).bind(creator.oid, attemptId, now);
+  const statements = (permissionIds as string[]).flatMap(permissionId => [
+    env.DB.prepare(
+      `INSERT INTO od_permissions (owner, item_id, permission_id, scope_id, drive_id, adopted, released_at)
+       VALUES (?1, ?2, ?3, ?4, ?5, 0, NULL)
+       ON CONFLICT (owner, item_id, permission_id) DO UPDATE SET adopted = 0`,
+    ).bind(creator.oid, itemId, permissionId, scopeId, driveId),
+    env.DB.prepare(
+      `UPDATE od_permissions SET released_at = ?4
+       WHERE owner = ?1 AND item_id = ?2 AND permission_id = ?3 AND released_at IS NULL AND NOT ${usedByLiveLink(null)}`,
+    ).bind(creator.oid, itemId, permissionId, now),
+  ]);
+  const results = await env.DB.batch([cancel, ...statements, ledgerStatement(env, creator.oid)]);
+  return json({ release: ((results.at(-1)?.results ?? []) as ReleaseRow[]).map(releaseView) });
 }
 
 // ─── names ───
@@ -357,29 +763,64 @@ export async function checkNameAvailable(env: Env, creator: Creator, rawName: st
 // ─── erase and housekeeping ───
 
 /**
+ * SQL: whether DELETE /api/me may go ahead. ?1 the account, ?2 1 when the
+ * client removes released permissions. An older app may erase only an
+ * account with no OneDrive permission Milkbox made: it would leave them on
+ * the files. Part of every erase statement, so the check and the erase are
+ * one transaction (no statement adds or drops such a permission).
+ */
+export const ERASE_ALLOWED = '(?2 = 1 OR NOT EXISTS (SELECT 1 FROM od_permissions WHERE owner = ?1 AND adopted = 0))';
+
+/**
  * Every link of the account, retired (never reissued) and deleted, and the
  * account's id blanked on codes it retired before: part of DELETE /api/me.
- * Returned as statements so the caller commits them with the account row.
+ * Every OneDrive permission Milkbox made for the account's links is
+ * released, not forgotten: it stays on the list of releases until the
+ * client confirms it's gone from OneDrive, so an erase whose answer is lost
+ * loses nothing (the daily cron deletes them 30 days on, removed or not).
+ * Adopted ones are forgotten. Returned as statements so the caller commits
+ * them with the account row; see ERASE_BLOCKED and ERASE_RELEASES.
  */
-export function eraseLinksStatements(env: Env, oid: string, now: number): D1PreparedStatement[] {
+export function eraseLinksStatements(env: Env, oid: string, now: number, release: boolean): D1PreparedStatement[] {
+  const removes = release ? 1 : 0;
   return [
+    env.DB.prepare(`SELECT NOT ${ERASE_ALLOWED} AS blocked`).bind(oid, removes),
     env.DB.prepare(
       `INSERT OR REPLACE INTO retired_codes (code, owner, custom, retired_at)
-       SELECT code, '', custom, ?2 FROM links WHERE owner = ?1`,
-    ).bind(oid, now),
-    env.DB.prepare('DELETE FROM links WHERE owner = ?1').bind(oid),
-    env.DB.prepare("UPDATE retired_codes SET owner = '' WHERE owner = ?1").bind(oid),
+       SELECT code, '', custom, ?3 FROM links WHERE owner = ?1 AND ${ERASE_ALLOWED}`,
+    ).bind(oid, removes, now),
+    env.DB.prepare(`DELETE FROM links WHERE owner = ?1 AND ${ERASE_ALLOWED}`).bind(oid, removes),
+    env.DB.prepare(`UPDATE retired_codes SET owner = '' WHERE owner = ?1 AND ${ERASE_ALLOWED}`).bind(oid, removes),
+    env.DB.prepare(`DELETE FROM od_permissions WHERE owner = ?1 AND adopted = 1 AND ${ERASE_ALLOWED}`).bind(oid, removes),
+    // Every one, its timestamp new: the 30 days count from the erase.
+    env.DB.prepare(`UPDATE od_permissions SET released_at = ?3 WHERE owner = ?1 AND ${ERASE_ALLOWED}`).bind(oid, removes, now),
+    ledgerStatement(env, oid),
   ];
 }
 
+/** Where eraseLinksStatements' results say an older app was refused, and the first page of releases. */
+export const ERASE_BLOCKED = 0;
+export const ERASE_RELEASES = 6;
+
+/** The rows at ERASE_RELEASES, as the client takes them. */
+export function erasedReleases(rows: unknown[]): Release[] {
+  return (rows as ReleaseRow[]).map(releaseView);
+}
+
 /**
- * Daily: create counters past their window go, custom names past their hold
- * are freed, and a retired random code (kept forever, so it's never issued
- * again) stops naming its owner.
+ * Daily: create counters and attempts past their day go, custom names past
+ * their hold are freed, a retired random code (kept forever, so it's never
+ * issued again) stops naming its owner, and an erased account's OneDrive
+ * permissions are forgotten 30 days on, whether or not its app removed them.
  */
 export async function pruneLinks(env: Env, now = Date.now()): Promise<void> {
   await env.DB.batch([
     env.DB.prepare('DELETE FROM link_creates WHERE window_start <= ?1').bind(now - CREATE_WINDOW_MS),
+    env.DB.prepare('DELETE FROM link_attempts WHERE at <= ?1').bind(now - CREATE_WINDOW_MS),
+    env.DB.prepare(
+      `DELETE FROM od_permissions WHERE released_at <= ?1
+       AND NOT EXISTS (SELECT 1 FROM accounts WHERE oid = od_permissions.owner)`,
+    ).bind(now - NAME_HOLD_MS),
     env.DB.prepare('DELETE FROM retired_codes WHERE custom = 1 AND retired_at <= ?1').bind(now - NAME_HOLD_MS),
     env.DB.prepare(
       "UPDATE retired_codes SET owner = '' WHERE custom = 0 AND owner != '' AND retired_at <= ?1",

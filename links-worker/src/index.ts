@@ -10,7 +10,16 @@
 import { deleteMe, getMe, listCodes, mintCode, pruneRedeemAttempts, redeem, revokeCode } from './api';
 import { corsHeaders, errorJson, HttpError, noContent, page, text, withHeaders } from './http';
 import { bearer, verifyCreatorToken } from './jwt';
-import { checkNameAvailable, createLink, deleteLink, listLinks, pruneLinks } from './links';
+import {
+  checkNameAvailable,
+  confirmReleases,
+  createLink,
+  deleteLink,
+  listLinks,
+  listReleases,
+  pruneLinks,
+  reportPermissions,
+} from './links';
 import { codeFromPath } from './names';
 import { HOME_PAGE, NOT_FOUND_PAGE } from './pages';
 import { resolve } from './resolve';
@@ -35,7 +44,7 @@ async function route(request: Request, env: Env, path: string): Promise<Response
 
   if (path === '/api/me') {
     if (method === 'GET') return getMe(env, creator);
-    if (method === 'DELETE') return deleteMe(env, creator);
+    if (method === 'DELETE') return deleteMe(request, env, creator);
     throw new HttpError(405, 'method-not-allowed');
   }
   if (path === '/api/redeem') {
@@ -45,6 +54,15 @@ async function route(request: Request, env: Env, path: string): Promise<Response
   if (path === '/api/links') {
     if (method === 'GET') return listLinks(request, env, creator);
     if (method === 'POST') return createLink(request, env, creator);
+    throw new HttpError(405, 'method-not-allowed');
+  }
+  if (path === '/api/releases') {
+    if (method === 'GET') return listReleases(env, creator);
+    if (method === 'POST') return reportPermissions(request, env, creator);
+    throw new HttpError(405, 'method-not-allowed');
+  }
+  if (path === '/api/releases/done') {
+    if (method === 'POST') return confirmReleases(request, env, creator);
     throw new HttpError(405, 'method-not-allowed');
   }
   const link = /^\/api\/links\/([^/]+)$/.exec(path);

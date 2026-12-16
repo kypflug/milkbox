@@ -1,0 +1,413 @@
+/**
+ * The OneDrive half of a file link (Milkbox Pro): the anonymous sharing links
+ * a short link to a file hands visitors on to, made and removed with the
+ * owner's own Graph token. mb.direct never calls Graph. It records which
+ * permissions each link uses, and keeps the account's list of releases:
+ * permissions no live link uses any more, until this app has removed them
+ * and confirmed it (links-worker/src/links.ts). A lost response, a reload or
+ * a failed removal therefore loses nothing: the next refresh finds the list.
+ *
+ * OneDrive keeps one anonymous view link and one embed link per file, so
+ * asking again returns the same permission (200, where a new one is 201)
+ * and every short link to a file shares them (spec, "Shared permissions").
+ *
+ * Everything here that touches those permissions, or makes or revokes a link
+ * that uses them, holds one Web Lock, so no two tabs (or two calls in one)
+ * interleave: a removal can't land between OneDrive handing out a
+ * permission and mb.direct recording the link that uses it. Devices don't
+ * share the lock (spec, "Known gaps").
+ *
+ * What a create has made on OneDrive is kept on this device (IndexedDB
+ * settings) from the moment each permission comes back until mb.direct has
+ * the link, or has been told about them (see PermissionReport). Signing out
+ * clears that.
+ *
+ * The Graph calls need the share tier (Files.ReadWrite): createLink is
+ * refused under the app-folder scope, even on a file in the app folder.
+ */
+
+import { ConsentRequiredError } from './auth';
+import { getChat, getSetting, putSetting } from './db';
+import { GRAPH_BASE, graphFetch, isGoneError, itemByPathUrl, type DriveRef } from './graph';
+import {
+  confirmReleases,
+  DRIVE_ID,
+  fetchReleases,
+  ITEM_ID,
+  PERMISSION_ID,
+  RELEASES_PAGE,
+  reportPermissions,
+  type LinkPermission,
+  type PermissionReport,
+  type ReleasedPermission,
+} from './links-api';
+
+const LOCAL_KEY = 'milkbox:link-releases';
+const SHARING_LOCK = 'milkbox:link-sharing';
+/** Where OneDrive's sharing links for personal accounts live, as mb.direct accepts them. */
+const ONEDRIVE_HOSTS = new Set(['1drv.ms', 'onedrive.live.com']);
+const SCOPE_ID = /^(?:private|chat:[0-7][0-9A-HJKMNP-TV-Z]{25})$/;
+const ATTEMPT_ID = /^[A-Za-z0-9-]{8,64}$/;
+/** Pages of releases one drain works through before leaving the rest to the next refresh. */
+const DRAIN_PAGES = 20;
+
+export class FileGoneError extends Error {
+  constructor() {
+    super('The file is no longer there to share');
+  }
+}
+
+/** The file's item in Graph: the user's own drive, or a chat host's. */
+function itemUrl(driveId: string | null, itemId: string): string {
+  const item = encodeURIComponent(itemId);
+  return driveId
+    ? `${GRAPH_BASE}/drives/${encodeURIComponent(driveId)}/items/${item}`
+    : `${GRAPH_BASE}/me/drive/items/${item}`;
+}
+
+interface Place {
+  /** The chat host's drive, kept with the link so its permissions can be removed after leaving; null for the user's own. */
+  driveId: string | null;
+  /** The folder the drop's paths start from. */
+  root: DriveRef;
+}
+
+async function placeFor(scopeId: string): Promise<Place> {
+  if (scopeId === 'private') return { driveId: null, root: { kind: 'approot' } };
+  const chat = scopeId.startsWith('chat:') ? await getChat(scopeId.slice(5)) : undefined;
+  if (!chat) throw new FileGoneError();
+  return { driveId: chat.driveId, root: { kind: 'item', driveId: chat.driveId, itemId: chat.itemId } };
+}
+
+/**
+ * The drop's file, found by its path under the drop's own folder (the
+ * private feed's, or the chat's), not by the item id its JSON carries:
+ * anyone in a chat can write a drop's JSON, but validate-drop.ts keeps its
+ * path inside `files/<drop id>/`, so only that drop's file can be shared,
+ * never another item in the drive. A folder there is refused.
+ */
+async function resolveFile(root: DriveRef, path: string): Promise<string> {
+  let item: { id?: unknown; file?: unknown };
+  try {
+    const res = await graphFetch(`${itemByPathUrl(root, path)}?$select=id,file`, undefined, 'share');
+    item = (await res.json()) as typeof item;
+  } catch (err) {
+    if (isGoneError(err)) throw new FileGoneError();
+    throw err;
+  }
+  if (typeof item.id !== 'string' || !ITEM_ID.test(item.id) || typeof item.file !== 'object' || item.file === null) {
+    throw new FileGoneError();
+  }
+  return item.id;
+}
+
+// ─── the lock ───
+
+let localQueue: Promise<unknown> = Promise.resolve();
+
+/** One at a time, across tabs; without Web Locks, in this tab at least. Never nested. */
+function withSharingLock<T>(task: () => Promise<T>): Promise<T> {
+  if (typeof navigator !== 'undefined' && navigator.locks) return navigator.locks.request(SHARING_LOCK, task);
+  const run = localQueue.then(task);
+  localQueue = run.catch(() => undefined);
+  return run;
+}
+
+// ─── what only this device knows ───
+
+/*
+ * One PermissionReport per create attempt that hasn't settled: the
+ * permissions Milkbox made for it, written as each comes back from
+ * OneDrive. Dropped when mb.direct records the link, or once it has been
+ * told (POST /api/releases): that cancels the attempt, so a create still on
+ * its way is refused, and frees whichever permissions no link it has uses.
+ * An entry can have none left, when a later attempt took them over; it's
+ * still sent, to cancel its attempt.
+ */
+
+function validLocalEntry(value: unknown): PermissionReport | null {
+  if (typeof value !== 'object' || value === null) return null;
+  const entry = value as Record<string, unknown>;
+  const { attemptId, scopeId, itemId, permissionIds } = entry;
+  const driveId = entry.driveId ?? null;
+  if (typeof attemptId !== 'string' || !ATTEMPT_ID.test(attemptId)) return null;
+  if (typeof scopeId !== 'string' || !SCOPE_ID.test(scopeId)) return null;
+  if (driveId !== null && (typeof driveId !== 'string' || !DRIVE_ID.test(driveId))) return null;
+  if (typeof itemId !== 'string' || !ITEM_ID.test(itemId)) return null;
+  if (!Array.isArray(permissionIds) || permissionIds.length > 2) return null;
+  if (!permissionIds.every(id => typeof id === 'string' && PERMISSION_ID.test(id))) return null;
+  return { attemptId, scopeId, driveId, itemId, permissionIds };
+}
+
+async function readLocal(): Promise<PermissionReport[]> {
+  const raw = await getSetting<unknown>(LOCAL_KEY);
+  if (!Array.isArray(raw)) return [];
+  return raw.map(validLocalEntry).filter((entry): entry is PermissionReport => entry !== null);
+}
+
+/** Inside the lock, like every write of the list. */
+async function removeLocal(attemptId: string): Promise<void> {
+  const local = await readLocal();
+  const kept = local.filter(entry => entry.attemptId !== attemptId);
+  if (kept.length !== local.length) await putSetting(LOCAL_KEY, kept);
+}
+
+/**
+ * Note what an attempt has made so far, in one write. Any of it another
+ * entry held (made by an attempt that didn't settle) moves to this one,
+ * since this link will use it: Milkbox made it, so it joins `created`, as
+ * every new (201) permission does. The attempt's entry then holds exactly
+ * the created ones.
+ */
+async function recordMade(report: PermissionReport, made: Made[], created: Set<string>): Promise<void> {
+  const ids = made.map(m => m.id);
+  const kept: PermissionReport[] = [];
+  for (const entry of await readLocal()) {
+    if (entry.attemptId === report.attemptId) continue;
+    if (entry.itemId !== report.itemId) {
+      kept.push(entry);
+      continue;
+    }
+    for (const id of entry.permissionIds) if (ids.includes(id)) created.add(id);
+    kept.push({ ...entry, permissionIds: entry.permissionIds.filter(id => !ids.includes(id)) });
+  }
+  for (const m of made) if (m.isNew) created.add(m.id);
+  report.permissionIds = ids.filter(id => created.has(id));
+  if (report.permissionIds.length) kept.push({ ...report });
+  await putSetting(LOCAL_KEY, kept);
+}
+
+// ─── OneDrive ───
+
+function sharingUrl(value: unknown): string {
+  if (typeof value !== 'string') throw new Error('createLink returned no link');
+  const url = new URL(value);
+  if (url.protocol !== 'https:' || !ONEDRIVE_HOSTS.has(url.hostname)) throw new Error('createLink returned an unexpected link');
+  return url.href;
+}
+
+interface Made {
+  kind: 'view' | 'embed';
+  id: string;
+  url: string;
+  isNew: boolean;
+}
+
+async function createSharingLink(base: string, kind: 'view' | 'embed'): Promise<Made> {
+  const res = await graphFetch(
+    `${base}/createLink`,
+    {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ type: kind, scope: 'anonymous' }),
+    },
+    'share',
+  );
+  const data = (await res.json()) as { id?: unknown; link?: { webUrl?: unknown; type?: unknown } };
+  if (typeof data.id !== 'string' || !PERMISSION_ID.test(data.id) || data.link?.type !== kind) {
+    throw new Error('createLink returned an unexpected permission');
+  }
+  return { kind, id: data.id, url: sharingUrl(data.link.webUrl), isNew: res.status === 201 };
+}
+
+/** Remove one permission. Already gone (the file, or the permission) counts as done. */
+async function removePermission(release: ReleasedPermission): Promise<void> {
+  try {
+    await graphFetch(
+      `${itemUrl(release.driveId, release.itemId)}/permissions/${encodeURIComponent(release.permissionId)}`,
+      { method: 'DELETE' },
+      'share',
+    );
+  } catch (err) {
+    if (!isGoneError(err)) throw err;
+  }
+}
+
+/** Remove what it can → the ones that went. No consent or no connection stops the rest, which would fail the same way. */
+async function removeEach(releases: ReleasedPermission[]): Promise<ReleasedPermission[]> {
+  const done: ReleasedPermission[] = [];
+  for (const release of releases) {
+    try {
+      await removePermission(release);
+      done.push(release);
+    } catch (err) {
+      if (err instanceof ConsentRequiredError || !navigator.onLine) break;
+      console.debug('[Links] Removing a OneDrive sharing link failed; will retry');
+    }
+  }
+  return done;
+}
+
+// ─── inside the lock ───
+
+/**
+ * Remove the account's releases from OneDrive and confirm the ones that
+ * went, a page at a time while pages come full and removals go through.
+ * Never throws: what's left stays on mb.direct's list for next time.
+ */
+async function drain(first: ReleasedPermission[]): Promise<void> {
+  let page = first;
+  for (let round = 0; round < DRAIN_PAGES; round++) {
+    const done = await removeEach(page);
+    if (done.length === 0) return;
+    try {
+      await confirmReleases(done);
+    } catch {
+      // Still listed: the next try finds them gone from OneDrive and confirms.
+      return;
+    }
+    if (page.length < RELEASES_PAGE) return;
+    try {
+      page = await fetchReleases();
+    } catch {
+      return;
+    }
+  }
+}
+
+/** After a create failed: tell mb.direct, then remove whatever it frees. Never throws: on failure the entry stays. */
+async function settleReport(report: PermissionReport): Promise<void> {
+  // Nothing Milkbox made: nothing to free, and no record was kept.
+  if (report.permissionIds.length === 0) return;
+  let releases: ReleasedPermission[];
+  try {
+    releases = await reportPermissions(report);
+  } catch {
+    console.debug('[Links] Reporting OneDrive sharing links failed; will retry');
+    return;
+  }
+  await removeLocal(report.attemptId);
+  await drain(releases);
+}
+
+/** Send every entry on this device's list → the account's releases as the last report returned them (so fresh), or null if none went. */
+async function settleLocal(): Promise<ReleasedPermission[] | null> {
+  let releases: ReleasedPermission[] | null = null;
+  for (const entry of await readLocal()) {
+    try {
+      releases = await reportPermissions(entry);
+      await removeLocal(entry.attemptId);
+    } catch {
+      /* stays for next time */
+    }
+  }
+  return releases;
+}
+
+// ─── for links.ts and pro.ts ───
+
+export interface FileTarget {
+  scopeId: string;
+  /** The drop's `file.path`, under its folder. */
+  path: string;
+  /** An image: an embed link too, for the page's preview. */
+  preview: boolean;
+}
+
+export interface SharedFile {
+  /** Names the create to mb.direct, so a report can cancel it. */
+  attemptId: string;
+  /** A chat file's drive (the host's); null for the user's own. */
+  driveId: string | null;
+  itemId: string;
+  viewUrl: string;
+  embedUrl: string | null;
+  permissions: LinkPermission[];
+}
+
+/**
+ * Make a file link: the file's anonymous view link (and for an image its
+ * embed link) first, then `create`, which records the link at mb.direct
+ * with them. The share tier is needed: ConsentRequiredError until granted.
+ *
+ * A permission this app made, or took over from an attempt that didn't
+ * settle, counts as created, so mb.direct never takes it for one the owner
+ * made in OneDrive. If `create` fails, mb.direct is told about those, and it
+ * frees any that no link it has uses: never one the owner made, and never
+ * one a link it did record (an answer that was lost) still uses.
+ */
+export function createWithSharedFile<T>(target: FileTarget, create: (shared: SharedFile) => Promise<T>): Promise<T> {
+  return withSharingLock(async () => {
+    const { scopeId } = target;
+    const place = await placeFor(scopeId);
+    const itemId = await resolveFile(place.root, target.path);
+    const base = itemUrl(place.driveId, itemId);
+    const report: PermissionReport = {
+      attemptId: crypto.randomUUID(),
+      scopeId,
+      driveId: place.driveId,
+      itemId,
+      permissionIds: [],
+    };
+    const made: Made[] = [];
+    const created = new Set<string>();
+    try {
+      for (const kind of target.preview ? (['view', 'embed'] as const) : (['view'] as const)) {
+        made.push(await createSharingLink(base, kind));
+        // Kept before anything else goes out: a tab closed from here on
+        // leaves the next refresh a record of it.
+        await recordMade(report, made, created);
+      }
+    } catch (err) {
+      // The embed failed after a new view link: don't leave that behind.
+      await settleReport(report);
+      if (isGoneError(err)) throw new FileGoneError();
+      throw err;
+    }
+    try {
+      const result = await create({
+        attemptId: report.attemptId,
+        driveId: place.driveId,
+        itemId,
+        viewUrl: made[0]!.url,
+        embedUrl: made.find(m => m.kind === 'embed')?.url ?? null,
+        permissions: made.map(m => ({ permissionId: m.id, kind: m.kind, created: created.has(m.id) })),
+      });
+      await removeLocal(report.attemptId);
+      return result;
+    } catch (err) {
+      await settleReport(report);
+      throw err;
+    }
+  });
+}
+
+/**
+ * Revoke a link (`revoke` → the account's releases, from mb.direct), then
+ * remove those from OneDrive. Removing never fails the revoke: what's left
+ * stays listed for the next refresh.
+ */
+export function revokeWithReleases(revoke: () => Promise<ReleasedPermission[]>): Promise<void> {
+  return withSharingLock(async () => drain(await revoke()));
+}
+
+/**
+ * Erase the account at mb.direct (`erase` → its releases, now every
+ * permission Milkbox made for its links), then remove them. This device's
+ * reports go first, so mb.direct has everything to hand back; it keeps them
+ * listed until each is confirmed, so an erase whose answer is lost loses
+ * nothing.
+ */
+export function eraseWithReleases(erase: () => Promise<ReleasedPermission[]>): Promise<void> {
+  return withSharingLock(async () => {
+    await settleLocal();
+    await drain(await erase());
+  });
+}
+
+/**
+ * After a refresh: this device's list, then the account's releases if
+ * there are any (`pending`, from the list just read; the list itself is read
+ * again inside the lock). Never throws.
+ */
+export async function flushReleases(pending: number): Promise<void> {
+  if (pending === 0 && (await readLocal()).length === 0) return;
+  await withSharingLock(async () => {
+    try {
+      const releases = (await settleLocal()) ?? (pending > 0 ? await fetchReleases() : []);
+      await drain(releases);
+    } catch {
+      console.debug('[Links] Reading the OneDrive links to remove failed; will retry');
+    }
+  });
+}
