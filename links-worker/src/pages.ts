@@ -74,11 +74,13 @@ export const DISABLED_PAGE = message('This link has been disabled', ['It broke m
 
 /** Text that can't be in a bare URL: space, quotes and angle brackets, which usually wrap one. */
 const BARE_URL = /https?:\/\/[^\s<>"']+/g;
-const CLOSERS: Record<string, string> = { ')': '(', ']': '[', '}': '{' };
-
-function count(value: string, char: string): number {
-  return value.split(char).length - 1;
-}
+const CLOSERS = new Map([
+  [')', '('],
+  [']', '['],
+  ['}', '{'],
+]);
+const OPENERS = new Set(CLOSERS.values());
+const SENTENCE_END = '.,!?:;';
 
 /**
  * Trailing punctuation is the sentence's, not the URL's: "see
@@ -87,14 +89,26 @@ function count(value: string, char: string): number {
  * https://en.wikipedia.org/wiki/Function_(mathematics).
  */
 function trimUrl(match: string): string {
-  let url = match;
-  while (url) {
-    const last = url.charAt(url.length - 1);
-    const opener = CLOSERS[last];
-    if (!'.,!?:;'.includes(last) && !(opener && count(url, last) > count(url, opener))) break;
-    url = url.slice(0, -1);
+  // One count up front, kept as the end moves left: linear, however many
+  // brackets a text piles on the end.
+  const counts = new Map<string, number>();
+  for (const char of match) {
+    if (CLOSERS.has(char) || OPENERS.has(char)) counts.set(char, (counts.get(char) ?? 0) + 1);
   }
-  return url;
+  let end = match.length;
+  while (end > 0) {
+    const last = match.charAt(end - 1);
+    const opener = CLOSERS.get(last);
+    if (opener !== undefined) {
+      const closed = counts.get(last) ?? 0;
+      if (closed <= (counts.get(opener) ?? 0)) break;
+      counts.set(last, closed - 1);
+    } else if (!SENTENCE_END.includes(last)) {
+      break;
+    }
+    end--;
+  }
+  return match.slice(0, end);
 }
 
 /** The text, escaped, with its bare URLs as links. Every piece is escaped, the links' addresses too. */

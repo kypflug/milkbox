@@ -517,7 +517,8 @@ export async function renderFeed(
           ...permsFor(own),
           // `own` is this device's drops in the private feed; all of them are yours.
           canLink: links.canLink && canShortLink(record, isChat ? own : true),
-          linked: links.liveByDrop.has(dropKey(scopeId, record.meta.id)),
+          // Pro only, like the action: after Pro ends, links stay in Settings › Pro.
+          linked: links.canLink && links.liveByDrop.has(dropKey(scopeId, record.meta.id)),
         };
         html += renderDropCard(record, presentation);
       }

@@ -12,7 +12,7 @@ import QRCode from 'qrcode';
 import { showToast } from '../components/toast';
 import { ConsentRequiredError } from '../services/auth';
 import { checkLinkName, LinksHttpError, shortUrlFor, shortUrlLabel, type NameCheck, type ShortLink } from '../services/links-api';
-import { createLink, isLive, linksForDrop, revokeLink } from '../services/links';
+import { createLink, isLive, linksForDrop, onLinksChange, revokeLink } from '../services/links';
 import type { DropMeta } from '../types';
 import { escapeAttr, escapeHtml } from '../utils/storage';
 import { openModal } from './chat-sheets';
@@ -139,6 +139,7 @@ export function showLinkSheet(drop: DropMeta, scopeId: string): void {
 
   function cleanup(): void {
     clearTimeout(checkTimer);
+    unsubscribeLinks();
     window.removeEventListener('online', onOnline);
     window.removeEventListener('offline', updateCreate);
   }
@@ -342,8 +343,26 @@ export function showLinkSheet(drop: DropMeta, scopeId: string): void {
   window.addEventListener('online', onOnline);
   window.addEventListener('offline', updateCreate);
 
+  /**
+   * The mirror changed (a refresh landed, or another tab made or revoked a
+   * link): redraw the list. The form keeps its state and what's typed in it;
+   * only a list left empty brings the form back.
+   */
+  let reloadSeq = 0;
+  async function reload(): Promise<void> {
+    const seq = ++reloadSeq;
+    const fresh = await linksForDrop(scopeId, drop.id);
+    if (seq !== reloadSeq) return;
+    links = fresh;
+    draw({ showForm: !form.hidden || links.length === 0 });
+  }
+  const unsubscribeLinks = onLinksChange(() => void reload());
+
   void (async () => {
-    links = await linksForDrop(scopeId, drop.id);
+    const seq = ++reloadSeq;
+    const fresh = await linksForDrop(scopeId, drop.id);
+    if (seq !== reloadSeq) return;
+    links = fresh;
     draw();
     if (!form.hidden) nameInput.focus();
   })();
