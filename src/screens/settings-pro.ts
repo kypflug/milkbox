@@ -301,7 +301,21 @@ export function mountProSettings(panel: HTMLElement): ProSettingsApi {
         ? {
             status: record.status,
             consentLost: Boolean(record.consentLost),
-            links: links.map(link => [link.code, link.kind, link.url, link.excerpt, link.opens, link.lastOpenedAt, link.disabledAt, link.expiresAt]),
+            // Everything a row draws or its Revoke button carries: a custom
+            // name remade elsewhere differs only in createdAt.
+            links: links.map(link => [
+              link.code,
+              link.createdAt,
+              link.custom,
+              link.kind,
+              link.visibility,
+              link.url,
+              link.excerpt,
+              link.opens,
+              link.lastOpenedAt,
+              link.disabledAt,
+              link.expiresAt,
+            ]),
           }
         : null,
     );
