@@ -109,6 +109,10 @@ export function describeLinkError(err: unknown): string {
         return `${first} and ${second} are the same Microsoft account. Keep one of them.`;
       case 'refused':
         return `OneDrive won’t share with ${first}. If it’s your own address, you don’t need to name it.`;
+      case 'unremovable':
+        return err.emails.length === 1
+          ? `OneDrive couldn’t take access back from ${first} later, so Milkbox won’t share this file with it. Remove it.`
+          : `OneDrive couldn’t take access back from ${err.emails.length} of these addresses later, so Milkbox won’t share this file with them. Remove them.`;
     }
   }
   if (err instanceof OneDriveAnswerError) return 'OneDrive sent an unexpected answer. Try again.';
@@ -194,6 +198,7 @@ const PROBLEM_TEXT: Record<InviteProblemError['reason'], string> = {
   'no-account': 'No Microsoft account for this address',
   'same-account': 'The same Microsoft account as another address here',
   refused: 'OneDrive won’t share with this address',
+  unremovable: 'OneDrive couldn’t take access back from this address',
 };
 
 /** The choice between anyone and named people, and the people. `id` keeps two pickers' radios apart. */

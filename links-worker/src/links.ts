@@ -352,7 +352,7 @@ function checkFileShare(file: Record<string, unknown>, access: Access, mime: str
   } else {
     // One invite per person, every person invited.
     const invited = new Set(permissions.map(p => (p.kind === 'invite' ? p.email : null)));
-    if (invited.size !== access.emails.length || access.emails.some(email => !invited.has(email))) {
+    if (permissions.length !== access.emails.length || access.emails.some(email => !invited.has(email))) {
       throw new HttpError(400, 'bad-file');
     }
   }

@@ -69,12 +69,13 @@ export class FileGoneError extends Error {
  * OneDrive wouldn't invite these people, so nothing was made: `no-account`,
  * an address with no Microsoft account (spike S3: 400 sharingFailed);
  * `same-account`, two addresses of one account; `refused`, an address
- * OneDrive gives more than view access, such as the owner's own.
+ * OneDrive gives more than view access, such as the owner's own;
+ * `unremovable`, one whose invite couldn't be removed again (inviteId).
  */
 export class InviteProblemError extends Error {
   constructor(
     readonly emails: string[],
-    readonly reason: 'no-account' | 'same-account' | 'refused',
+    readonly reason: 'no-account' | 'same-account' | 'refused' | 'unremovable',
   ) {
     super(`OneDrive couldn't invite ${emails.length} address(es): ${reason}`);
   }
@@ -304,6 +305,16 @@ async function permissionIdsOn(base: string): Promise<Set<string>> {
 }
 
 /**
+ * The id OneDrive gives a person's invite (S3): the base64 of their sign-in
+ * name. For a few addresses that has a `/` (`zoë@`, or a `?` in the right
+ * place), and OneDrive can't find a permission by such an id: it splits the
+ * URL there, encoded or not. Nobody is invited who couldn't be uninvited.
+ */
+function inviteId(email: string): string {
+  return btoa(String.fromCharCode(...new TextEncoder().encode(`i:0#.f|membership|${email}`)));
+}
+
+/**
  * Invite one person to view the file, without OneDrive emailing them
  * (spike S3: `requireSignIn` with `sendInvitation: false`). The permission
  * is theirs on this file whoever asks, so `before` (every permission on the
@@ -349,9 +360,9 @@ async function invitePerson(
 
 /**
  * Remove one permission. Already gone (the file, or the permission) counts
- * as done. OneDrive answers 400, not 404, for an invite that isn't there
- * (the owner removed it in OneDrive): then the file's list says, where this
- * account can see all of it. Elsewhere it stays listed, to try again.
+ * as done. OneDrive answers 400 or 403, not 404, for an invite that isn't
+ * there (the owner removed it in OneDrive): then the file's list says, where
+ * this account can see all of it. Elsewhere it stays listed, to try again.
  */
 async function removePermission(release: ReleasedPermission): Promise<void> {
   const base = itemUrl(release.driveId, release.itemId);
@@ -359,7 +370,7 @@ async function removePermission(release: ReleasedPermission): Promise<void> {
     await graphFetch(`${base}/permissions/${encodeURIComponent(release.permissionId)}`, { method: 'DELETE' }, 'share');
   } catch (err) {
     if (isGoneError(err)) return;
-    if (err instanceof GraphHttpError && err.status === 400 && (await ownsFiles(release.scopeId))) {
+    if (err instanceof GraphHttpError && (err.status === 400 || err.status === 403) && (await ownsFiles(release.scopeId))) {
       let ids: Set<string>;
       try {
         ids = await permissionIdsOn(base);
@@ -487,6 +498,8 @@ async function makePermissions(
     return { viewUrl, embedUrl: target.preview ? await make('embed') : null };
   }
   if (!(await ownsFiles(target.scopeId))) throw new HostOnlyError();
+  const unremovable = target.access.emails.filter(email => !PERMISSION_ID.test(inviteId(email)));
+  if (unremovable.length) throw new InviteProblemError(unremovable, 'unremovable');
   // Both addresses are the file's, and OneDrive opens it only for the people
   // invited. The one that comes with an invite is what S3 saw an invited
   // person open; the item's own stands in when there's none, and is checked

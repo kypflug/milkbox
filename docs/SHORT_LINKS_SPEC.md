@@ -320,9 +320,15 @@ Details:
     already there counts as found (`created: false`), like a `200` from
     `createLink`. A list that isn't whole, or has an entry without an id,
     stops the create or change before anyone is invited: an invite missing
-    from it would pass for one Milkbox made. An answer with any role but `read` is refused. Each
-    permission is recorded before the rest of OneDrive's answer is looked
-    at, so nothing in it can leave an unrecorded invite behind.
+    from it would pass for one Milkbox made. An answer with any role but
+    `read` is refused. Each permission is recorded before the rest of
+    OneDrive's answer is looked at, so nothing in it can leave an unrecorded
+    invite behind.
+  - **An address whose invite couldn't be removed is refused** before anyone
+    is invited, and the sheet says why. The base64 of a few addresses has a
+    `/` (`zoë@example.com`, `ab?@example.com`), and Graph can't find a
+    permission by such an id: it takes the `/`, encoded as `%2F` or not, for
+    a path step. Permission ids with a `/` are refused everywhere.
   - The link goes to the address the invite came with. Graph promises one
     only for sharing links, so without it the link goes to the file's own
     `webUrl`, which is on `onedrive.live.com` (not yet opened by an invited
@@ -338,7 +344,8 @@ Details:
     and remove it with the link. (S5 saw a guest list every sharing link on
     a file, but didn't try invites.) The sheet offers guests public links
     to their chat files and says why.
-  - Deleting an invite that isn't there any more answers `400`, not `404`.
+  - Deleting an invite that isn't there any more answers `400` or `403`, not
+    `404`.
     The client then lists the file's permissions, if the file is in the
     owner's OneDrive, and one that isn't listed counts as gone. If the list
     can't be trusted, the permission stays listed, to try again.
