@@ -249,13 +249,13 @@ export async function createLink(input: NewShortLink): Promise<ShortLink> {
  */
 export async function createFileLink(drop: DropMeta, scopeId: string, name?: string): Promise<ShortLink> {
   const file = drop.file;
-  const itemId = file?.itemId;
-  if (!file || !itemId) throw new FileGoneError();
-  return createWithSharedFile({ scopeId, itemId, preview: drop.kind === 'image' }, shared =>
+  if (!file?.path) throw new FileGoneError();
+  return createWithSharedFile({ scopeId, path: file.path, preview: drop.kind === 'image' }, shared =>
     createLink({
       kind: 'file',
       dropId: drop.id,
       scopeId,
+      attemptId: shared.attemptId,
       ...(name ? { name } : {}),
       file: {
         name: file.name,
@@ -263,7 +263,8 @@ export async function createFileLink(drop: DropMeta, scopeId: string, name?: str
         // A file the browser couldn't type has none.
         mime: file.mime || 'application/octet-stream',
         driveId: shared.driveId,
-        itemId,
+        // The item found at the drop's path, not the id in its JSON.
+        itemId: shared.itemId,
         viewUrl: shared.viewUrl,
         embedUrl: shared.embedUrl,
         permissions: shared.permissions,

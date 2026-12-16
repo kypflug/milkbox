@@ -30,13 +30,12 @@ export async function getMe(env: Env, creator: Creator): Promise<Response> {
 
 /**
  * DELETE /api/me[?release=1] — erase the account: every link (its code
- * retired, never reissued), its OneDrive permissions and the account row, in
- * one transaction → `{ release }`, every OneDrive permission Milkbox made
- * that its links use or used and the app hasn't removed yet, for the client
- * to remove (see DELETE /api/links/:code). The client clears the list of
- * releases first, so this is normally only what was made meanwhile. Without
- * `release=1` (an app from before file links) it's refused while there are
- * any. A redeemed code stays bound to the account id, so erasing data
+ * retired, never reissued) and the account row, in one transaction. Every
+ * OneDrive permission Milkbox made for its links joins the list of releases
+ * → `{ release }`, its first page, for the client to remove and confirm as
+ * after a revoke (see DELETE /api/links/:code). They stay listed until it
+ * does, at most 30 days. Without `release=1` (an app from before file links)
+ * it's refused while there are any. A redeemed code stays bound to the account id, so erasing data
  * doesn't end Pro. The redeem and create counters outlive this until their
  * windows end, so erasing can't reset a limit; the daily cron prunes them
  * after that.

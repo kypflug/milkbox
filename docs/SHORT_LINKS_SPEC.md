@@ -413,8 +413,9 @@ CREATE TABLE retired_codes (
 
 -- From phase 3 (migration 0003): one row per OneDrive permission an
 -- account's file links use, or used and the client hasn't deleted yet
--- ("Shared permissions"). Erasing the account hands every row to the
--- client and deletes them.
+-- ("Shared permissions"). Erasing the account releases every row Milkbox
+-- made; the cron deletes an erased account's rows 30 days later, deleted
+-- from OneDrive or not.
 CREATE TABLE od_permissions (
   owner           TEXT NOT NULL,
   item_id         TEXT NOT NULL,
@@ -424,6 +425,18 @@ CREATE TABLE od_permissions (
   adopted         INTEGER NOT NULL, -- made by the owner in OneDrive: never deleted by Milkbox
   released_at     INTEGER,          -- no live link uses it: on the list of releases
   PRIMARY KEY (owner, item_id, permission_id)
+);
+
+-- A file link create, by the attempt id the client gives it, kept a day. A
+-- report (POST /api/releases) cancels the attempt, so a create still on its
+-- way is refused when it lands rather than recorded after its permissions
+-- were freed.
+CREATE TABLE link_attempts (
+  owner           TEXT NOT NULL,
+  attempt_id      TEXT NOT NULL,
+  state           TEXT NOT NULL,    -- 'made' | 'cancelled'
+  at              INTEGER NOT NULL,
+  PRIMARY KEY (owner, attempt_id)
 );
 ```
 
@@ -443,13 +456,13 @@ Milkbox API: JSON, CORS allowing only `https://milkbox.stuntcamp.app` and
 | `POST /api/redeem` `{ code }` | Bind the code to the caller → the same body as `/api/me`. Errors: `invalid-code` (400 malformed, 404 unknown or revoked), `code-used` (409), `code-expired` (410), `already-pro` (409, code not spent), `rate-limited` (429). |
 | `GET /api/links[?before=<cursor>]` | The caller's links, newest first, 500 a page → `{ links, next }`; the cursor is `<createdAt>.<code>`. Every field except `od_*`, with the text cut to a 200-character `excerpt` (the client has the drop). The first page also has `pendingReleases`, how many permissions are on the list of releases. Pro or not, so a frozen link can still be seen and revoked. |
 | `GET /api/names/:name` | `{ available, reason? }` for a custom name: taken, reserved, held, or malformed. Pro only, 60 a minute per account. |
-| `POST /api/links` | Create. Body: `kind, visibility, dropId, scopeId, name?, url \| text \| file{ name, size, mime, driveId?, itemId, viewUrl, embedUrl?, permissions: [{ permissionId, kind, created }] }, allowedEmails?, expiresAt?`, with a file's caption as `text` → `201` with the link as `GET /api/links` describes it. The client builds the address from the code and its own idea of the service's origin, so local development links point at `wrangler dev`. Pro only. A taken `name` is a `409` (`name-taken`, or `name-held` within someone else's 30 days). Kinds and visibilities a phase hasn't reached are `400 unsupported`. |
+| `POST /api/links` | Create. Body: `kind, visibility, dropId, scopeId, name?, url \| text \| file{ name, size, mime, driveId?, itemId, viewUrl, embedUrl?, permissions: [{ permissionId, kind, created }] }, attemptId (file), allowedEmails?, expiresAt?`, with a file's caption as `text` → `201` with the link as `GET /api/links` describes it. The client builds the address from the code and its own idea of the service's origin, so local development links point at `wrangler dev`. Pro only. A taken `name` is a `409` (`name-taken`, or `name-held` within someone else's 30 days). Kinds and visibilities a phase hasn't reached are `400 unsupported`. |
 | `PATCH /api/links/:code` | Update text/url/caption, visibility, emails, expiry. Owner + pro, not frozen. |
 | `DELETE /api/links/:code[?created=<createdAt>]&release=1` | Delete. Owner, always allowed. Returns `{ release: [{ scopeId, driveId, itemId, permissionId }] }`: the account's list of releases, with this link's permissions on it unless another live link of the owner uses them or they were adopted, for the client to delete. A retry gets the list again. Without `release=1` (a client from before phase 3, which would drop the list), a file link answers `409 update-app` and stays. `created` pins the link: an owner can revoke a custom name and make it again, and a revoke aimed at the old link leaves the new one alone (the old one counts as already revoked). |
-| `GET /api/releases` | `{ release }`: the account's list of releases. |
+| `GET /api/releases` | `{ release }`: the account's list of releases, oldest first, 100 at a time (every answer that carries the list does the same); the client confirms a page and asks again. |
 | `POST /api/releases/done` `{ release: [{ itemId, permissionId }] }` | The client deleted these from OneDrive (or found them gone): off the list. One a new link has taken back meanwhile stays. |
-| `POST /api/releases` `{ scopeId, driveId?, itemId, permissionIds }` | The client made these for a create that failed or went unanswered. They're Milkbox's (never adopted), and those no live link lists join the list → `{ release }`. |
-| `DELETE /api/me?release=1` | Erase the caller: every link (retired, not reissued), every `od_permissions` row, the account row. A redeemed code stays bound, so erasing data doesn't end pro. Returns `{ release }`: every permission Milkbox made that the account's links use or used and the client hasn't deleted. Without `release=1`, an account with any gets `409 update-app` and nothing is erased; the check is in the erase's transaction. |
+| `POST /api/releases` `{ attemptId, scopeId, driveId?, itemId, permissionIds }` | The client made these (0–2) for a create that failed or went unanswered. In one transaction the create's attempt is cancelled (if it lands later, it's refused with `409 attempt-cancelled`), the permissions are marked Milkbox's (never adopted), and those no live link lists join the list → `{ release }`. Not Pro-only, but each report counts toward the daily 200 creates, and an account with 1,000 releases waiting gets `429 too-many-releases`. |
+| `DELETE /api/me?release=1` | Erase the caller: every link (retired, not reissued) and the account row. A redeemed code stays bound, so erasing data doesn't end pro. Every permission Milkbox made for the account's links is released, not forgotten, so an erase whose answer is lost loses nothing; adopted ones are forgotten. Returns `{ release }`, for the client to delete and confirm as after a revoke. The cron deletes an erased account's rows 30 days on. Without `release=1`, an account with any permission Milkbox made gets `409 update-app` and nothing is erased; the check is in the erase's transaction. |
 | `POST /api/admin/codes` | Mint `{ label?, expiresAt? }` → `{ id, code, label, expiresAt }` (plaintext only here). `expiresAt` defaults to 30 days, `null` means never, at most a year. |
 | `GET /api/admin/codes[?before=<id>]` | Newest first, 100 a page, with status and redeemer name → `{ codes, next }`; `next` is the cursor for the page after, or null. Settings › Admin shows "Show older codes" while there's one. |
 | `POST /api/admin/codes/:id/revoke` | Revoke `{ disableLinks? }`; freezes the redeemer's links, or disables them all. |
@@ -778,19 +791,27 @@ Tokens were decoded in the page, and only their claims were recorded.
      (`milkbox:link-sharing`), so in one browser a delete never lands
      between OneDrive handing out a permission and mb.direct recording the
      link that uses it.
-   - Compensation: before the create goes out, the permissions it made are
-     written to a durable list on the device (`milkbox:link-releases`), so
-     a closed tab doesn't lose them. If the create fails, refused or
-     unanswered, they're reported (`POST /api/releases`). The Worker
-     releases those that no link it has uses, in one transaction, so a
-     link that was recorded after all keeps them. A report that can't be
-     sent stays on the device's list and is retried after every refresh.
+   - The file shared is the one at the drop's path, under the drop's own
+     folder (the private feed's, or the chat's), never the item id in the
+     drop's JSON: anyone in a chat can write that JSON, but its path can't
+     leave `files/<drop id>/`. A folder there is refused.
+   - Compensation: each permission the create makes is written to a
+     durable list on the device (`milkbox:link-releases`) as soon as
+     OneDrive returns it, under the create's attempt id, so a closed tab
+     doesn't lose it. If the create fails, refused or unanswered, they're
+     reported (`POST /api/releases`). That cancels the attempt, so the
+     create is refused if it's still on its way, and the Worker releases
+     those that no link it has uses, in one transaction: a link that was
+     recorded after all keeps them. A report that can't be sent stays on
+     the device's list and is retried after every refresh. A later attempt
+     that gets the same permissions takes them over from that list in the
+     same write.
    - Revoke: the client deletes what the answer lists and confirms it.
      Whatever it couldn't delete stays on the Worker's list, and a refresh
      that sees `pendingReleases` reads the list again and retries.
-   - "Delete all my links" revokes each file link, and the erase first
-     clears the list of releases, so the erase normally hands nothing over.
-     What it does hand over goes on the device's list before any delete.
+   - "Delete all my links" revokes each file link, then erases. The erase
+     releases whatever is left rather than forgetting it, and the client
+     deletes and confirms it like any other release.
    - The landing page shows the name, type, size and caption, and "Open in
      OneDrive". Images get the inline preview, loaded straight from
      OneDrive; PDFs get none until Verification 20.
@@ -803,10 +824,12 @@ Tokens were decoded in the page, and only their claims were recorded.
        it goes, and its OneDrive URL stops working. Revoking it and making
        it again fixes it.
      - Sign-out empties the device's store. Only what's on the device's
-       list is lost with it: a create's report that couldn't be sent, or
-       what an erase handed over that couldn't be deleted yet. That
+       list is lost with it: a create's report that couldn't be sent. That
        "anyone" link stays on the file (OneDrive's Manage access shows it).
        The Worker's list of releases survives sign-out.
+     - After an erase, the Worker keeps the account's released permissions
+       for at most 30 days. One the client hasn't deleted by then stays on
+       its file.
      - A guest who left a chat may no longer be able to reach its files. A
        permission they can't delete stays on the list, and is retried,
        until the host deletes the chat or the permission.

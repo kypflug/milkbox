@@ -69,7 +69,9 @@ built as an installable PWA. Live at [milkbox.stuntcamp.app](https://milkbox.stu
   change it (though a deleted file can't be opened): revoke it from the drop
   or in Settings › Pro, which removes a file's OneDrive sharing link too, and
   can also delete every link and the rest of what `mb.direct` keeps. The id
-  stays only on the code you redeemed, because that is what makes you Pro.
+  stays only on the code you redeemed, because that is what makes you Pro,
+  and, for at most 30 days, on any file link's OneDrive ids whose sharing
+  link your browser hasn't removed yet.
 
 ## Development
 

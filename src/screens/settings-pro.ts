@@ -50,8 +50,9 @@ export const PRO_ABOUT_HTML = `
             OneDrive ids until that sharing link is removed (the file itself stays in your OneDrive).
             Links keep working, even if you delete their drops or this folder, until you revoke them or
             delete them all in Settings › Pro; only a file link’s file can’t be opened once its drop is
-            deleted. The id stays only on the upgrade code you redeemed,
-            because that’s what makes you Pro.
+            deleted. When you delete them all, the id stays only on the upgrade code you redeemed,
+            because that’s what makes you Pro, and, for at most 30 days, on any file link’s OneDrive ids
+            whose sharing link this app hasn’t removed yet.
           </p>`;
 
 const EXPIRY_CHOICES: Array<{ days: number | null; label: string }> = [

@@ -13,7 +13,9 @@
 -- `released_at`: no live link uses it any more. The owner's app removes it
 -- from OneDrive and then deletes the row, so a lost response, a reload or a
 -- failed removal can't lose it: it stays until the app says it's gone.
--- Erasing the account hands every row to the app and deletes them.
+-- Erasing the account releases every row Milkbox made (and forgets the
+-- adopted ones); the daily cron deletes an erased account's rows 30 days
+-- on, removed or not.
 CREATE TABLE od_permissions (
   owner          TEXT NOT NULL,     -- oid
   item_id        TEXT NOT NULL,     -- driveItem id
@@ -25,3 +27,16 @@ CREATE TABLE od_permissions (
   PRIMARY KEY (owner, item_id, permission_id)
 );
 CREATE INDEX od_permissions_released ON od_permissions(owner, released_at);
+
+-- A file link's create, by the attempt id its app gave it, for a day. A
+-- create that failed or went unanswered is reported (POST /api/releases)
+-- with its attempt id, which cancels the attempt: if the create is still on
+-- its way, it's refused, rather than recorded after its permissions were
+-- freed. Like link_creates, it outlives an erase until the cron prunes it.
+CREATE TABLE link_attempts (
+  owner       TEXT NOT NULL,     -- oid
+  attempt_id  TEXT NOT NULL,
+  state       TEXT NOT NULL CHECK (state IN ('made','cancelled')),
+  at          INTEGER NOT NULL,
+  PRIMARY KEY (owner, attempt_id)
+);

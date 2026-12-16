@@ -163,10 +163,10 @@ export async function redeemCode(code: string): Promise<ProStatus> {
 }
 
 /**
- * Erase what mb.direct keeps for this account → every OneDrive permission
- * Milkbox made that its links use or used and that isn't removed yet, for
- * the caller to remove: mb.direct forgets them. `release=1` says this client
- * removes them: mb.direct refuses an app that wouldn't.
+ * Erase what mb.direct keeps for this account → the account's releases,
+ * now every OneDrive permission Milkbox made for its links: they stay
+ * listed until this app confirms each is gone (at most 30 days). `release=1`
+ * says this client removes them: mb.direct refuses an app that wouldn't.
  */
 export async function deleteMyData(): Promise<ReleasedPermission[]> {
   return validateReleases(await linksFetch('/api/me?release=1', { method: 'DELETE' }), 'erase');
@@ -376,8 +376,8 @@ export type NewShortLink = {
 } & (
   | { kind: 'url'; url: string }
   | { kind: 'text'; text: string }
-  /** `text` is the caption. */
-  | { kind: 'file'; file: NewLinkFile; text?: string }
+  /** `text` is the caption; `attemptId` names the create, for a report to cancel. */
+  | { kind: 'file'; file: NewLinkFile; attemptId: string; text?: string }
 );
 
 export async function createShortLink(input: NewShortLink): Promise<ShortLink> {
@@ -391,7 +391,7 @@ export async function createShortLink(input: NewShortLink): Promise<ShortLink> {
       ? { url: input.url }
       : input.kind === 'text'
         ? { text: input.text }
-        : { file: { ...input.file }, ...(input.text ? { text: input.text } : {}) }),
+        : { file: { ...input.file }, attemptId: input.attemptId, ...(input.text ? { text: input.text } : {}) }),
   };
   return validateShortLink(await linksFetch('/api/links', { method: 'POST', body }));
 }
@@ -406,10 +406,14 @@ export interface ReleasedPermission {
   permissionId: string;
 }
 
-/** As the service checks them: nothing that could steer a Graph URL. */
-export const ITEM_ID = /^[A-Za-z0-9!._-]{1,200}$/;
-export const DRIVE_ID = /^[A-Za-z0-9!._-]{1,200}$/;
-export const PERMISSION_ID = /^[A-Za-z0-9._=+-]{1,200}$/;
+/**
+ * As the service checks them: nothing that could steer a Graph URL, so no
+ * slashes or percent signs, and never `.` or `..`, which encodeURIComponent
+ * leaves alone and a URL resolves as a path step.
+ */
+export const ITEM_ID = /^(?!\.{1,2}$)[A-Za-z0-9!._-]{1,200}$/;
+export const DRIVE_ID = /^(?!\.{1,2}$)[A-Za-z0-9!._-]{1,200}$/;
+export const PERMISSION_ID = /^(?!\.{1,2}$)[A-Za-z0-9._=+-]{1,200}$/;
 
 /** Checked like remote input; a list from a later service with something this app can't use fails whole. */
 export function validateRelease(entry: unknown): ReleasedPermission | null {
@@ -429,7 +433,10 @@ function validateReleases(value: unknown, what: string): ReleasedPermission[] {
   return value.release.map(entry => validateRelease(entry) ?? fail(what));
 }
 
-/** The account's releases: OneDrive permissions no live link uses, until this app confirms they're gone. */
+/** How many releases mb.direct sends at once, oldest first: a full page means there may be more. */
+export const RELEASES_PAGE = 100;
+
+/** The account's releases, a page of them: OneDrive permissions no live link uses, until this app confirms they're gone. */
 export async function fetchReleases(): Promise<ReleasedPermission[]> {
   return validateReleases(await linksFetch('/api/releases'), 'releases');
 }
@@ -442,18 +449,27 @@ export async function confirmReleases(done: ReleasedPermission[]): Promise<void>
   }
 }
 
+/** A create's OneDrive permissions, as this app made them, for mb.direct to settle if the create may not have landed. */
+export interface PermissionReport {
+  /** The create's attempt id: reporting cancels it, so a create still on its way is refused. */
+  attemptId: string;
+  scopeId: string;
+  driveId: string | null;
+  itemId: string;
+  permissionIds: string[];
+}
+
 /**
- * Tell mb.direct about permissions this app made for a link it may not have
- * recorded (refused, or the answer was lost) → the account's releases, with
- * them on it unless a live link uses them.
+ * Tell mb.direct about permissions this app made for a create it may not
+ * have recorded (refused, or the answer was lost) → the account's releases,
+ * with them on it unless a live link uses them.
  */
-export async function reportPermissions(
-  scopeId: string,
-  driveId: string | null,
-  itemId: string,
-  permissionIds: string[],
-): Promise<ReleasedPermission[]> {
-  const value = await linksFetch('/api/releases', { method: 'POST', body: { scopeId, driveId, itemId, permissionIds } });
+export async function reportPermissions(report: PermissionReport): Promise<ReleasedPermission[]> {
+  const { attemptId, scopeId, driveId, itemId, permissionIds } = report;
+  const value = await linksFetch('/api/releases', {
+    method: 'POST',
+    body: { attemptId, scopeId, driveId, itemId, permissionIds },
+  });
   return validateReleases(value, 'releases');
 }
 
