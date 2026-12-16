@@ -14,6 +14,8 @@
  * - `chats-changed`: The chat registry changed (create/join/leave/gone);
  *   carries `removedChatId` when a chat left the registry, so a tab showing
  *   that chat can leave it
+ * - `links-changed`: The short-link mirror was written (a create, revoke or
+ *   refresh); other tabs redraw badges, the link sheet and Settings › Pro
  *
  * scopeId is optional on the sync variants so tabs running an older build
  * still understand the events (they just refresh the whole feed).
@@ -26,7 +28,8 @@ export type BroadcastEvent =
   | { type: 'drop-mutated'; dropId: string; action: 'upsert' | 'delete'; scopeId?: ScopeId }
   | { type: 'auth-changed'; signedIn: boolean }
   | { type: 'store-reset' }
-  | { type: 'chats-changed'; removedChatId?: string };
+  | { type: 'chats-changed'; removedChatId?: string }
+  | { type: 'links-changed' };
 
 type BroadcastHandler = (event: BroadcastEvent) => void;
 

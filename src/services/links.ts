@@ -11,6 +11,7 @@
  * drop as it was made; editing or deleting the drop doesn't change it yet.
  */
 
+import { onBroadcast, postBroadcast } from './broadcast';
 import { getSetting, putSetting } from './db';
 import {
   createShortLink,
@@ -84,7 +85,13 @@ function withMirrorLock<T>(task: () => Promise<T>): Promise<T> {
 async function writeMirror(mirror: Mirror): Promise<void> {
   await putSetting(LINKS_KEY, { links: mirror.links, rev: mirror.rev, checkedAt: Date.now() });
   notify();
+  postBroadcast({ type: 'links-changed' });
 }
+
+// Another tab wrote the mirror: what this tab draws from it is out of date.
+onBroadcast(event => {
+  if (event.type === 'links-changed') notify();
+});
 
 /** Apply a create or revoke to the mirror, and mark it so a refresh already under way doesn't undo it. */
 function changeMirror(change: (links: ShortLink[]) => ShortLink[]): Promise<void> {
@@ -182,8 +189,18 @@ onProChange(() => void refreshLinks());
 
 /** Create a link (it needs a connection; nothing is queued) and add it to the mirror. */
 export async function createLink(input: NewShortLink): Promise<ShortLink> {
+  const sent = (await readMirror()).rev;
   const link = await createShortLink(input);
-  await changeMirror(links => [link, ...links.filter(other => other.code !== link.code)]);
+  let overlapped = false;
+  await withMirrorLock(async () => {
+    const mirror = await readMirror();
+    overlapped = mirror.rev !== sent;
+    await writeMirror({ links: [link, ...mirror.links.filter(other => other.code !== link.code)], rev: mirror.rev + 1 });
+  });
+  // Another create or revoke landed while this one was on its way, perhaps
+  // in a tab that had already listed this link and revoked it. The mirror
+  // could now show a link that's gone, so check with mb.direct.
+  if (overlapped) void refreshLinks();
   return link;
 }
 
