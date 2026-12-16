@@ -616,6 +616,11 @@
   accent-color: var(--accent);
 }
 
+.link-access-option:has(input:disabled) {
+  color: var(--ink-3);
+  cursor: default;
+}
+
 .link-people {
   display: flex;
   flex-direction: column;

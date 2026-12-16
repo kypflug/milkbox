@@ -80,6 +80,24 @@ export class InviteProblemError extends Error {
   }
 }
 
+/**
+ * Naming people on a file needs the file to be in the user's own OneDrive.
+ * In a chat someone else hosts, OneDrive shows a guest only the permissions
+ * that apply to them, so this app couldn't tell an invite it made from one
+ * the host did, and would remove the host's with the link.
+ */
+export class HostOnlyError extends Error {
+  constructor() {
+    super('Only the chat’s host can share its files with named people');
+  }
+}
+
+/** Whether this scope's files are in the user's own OneDrive: the private feed's, or a chat's they host. */
+export async function ownsFiles(scopeId: string): Promise<boolean> {
+  if (scopeId === 'private') return true;
+  return scopeId.startsWith('chat:') && (await getChat(scopeId.slice(5)))?.role === 'host';
+}
+
 /** The file's item in Graph: the user's own drive, or a chat host's. */
 function itemUrl(driveId: string | null, itemId: string): string {
   const item = encodeURIComponent(itemId);
@@ -109,10 +127,10 @@ async function placeFor(scopeId: string): Promise<Place> {
  * path inside `files/<drop id>/`, so only that drop's file can be shared,
  * never another item in the drive. A folder there is refused.
  */
-async function resolveFile(root: DriveRef, path: string): Promise<string> {
-  let item: { id?: unknown; file?: unknown };
+async function resolveFile(root: DriveRef, path: string): Promise<{ itemId: string; webUrl: unknown }> {
+  let item: { id?: unknown; file?: unknown; webUrl?: unknown };
   try {
-    const res = await graphFetch(`${itemByPathUrl(root, path)}?$select=id,file`, undefined, 'share');
+    const res = await graphFetch(`${itemByPathUrl(root, path)}?$select=id,file,webUrl`, undefined, 'share');
     item = (await res.json()) as typeof item;
   } catch (err) {
     if (isGoneError(err)) throw new FileGoneError();
@@ -121,7 +139,7 @@ async function resolveFile(root: DriveRef, path: string): Promise<string> {
   if (typeof item.id !== 'string' || !ITEM_ID.test(item.id) || typeof item.file !== 'object' || item.file === null) {
     throw new FileGoneError();
   }
-  return item.id;
+  return { itemId: item.id, webUrl: item.webUrl };
 }
 
 // ─── the lock ───
@@ -202,6 +220,7 @@ async function recordMade(report: PermissionReport, made: Made[], created: Set<s
 
 // ─── OneDrive ───
 
+/** An address visitors can be sent to: https, on OneDrive's own hosts. */
 function sharingUrl(value: unknown): string {
   if (typeof value !== 'string') throw new Error('OneDrive returned no link');
   const url = new URL(value);
@@ -209,16 +228,31 @@ function sharingUrl(value: unknown): string {
   return url.href;
 }
 
+function sharingUrlOrNull(value: unknown): string | null {
+  try {
+    return sharingUrl(value);
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * A permission as OneDrive returned it. Only its id is checked here: once
+ * there's an id there may be new access on the file, so it's recorded
+ * (recordMade) before anything else about the answer can fail.
+ */
 interface Made {
   kind: 'view' | 'embed' | 'invite';
   id: string;
-  url: string;
   isNew: boolean;
   /** An invite's person. */
   email?: string;
 }
 
-async function createSharingLink(base: string, kind: 'view' | 'embed'): Promise<Made> {
+async function createSharingLink(
+  base: string,
+  kind: 'view' | 'embed',
+): Promise<{ made: Made; link: { webUrl?: unknown; type?: unknown } | undefined }> {
   const res = await graphFetch(
     `${base}/createLink`,
     {
@@ -229,13 +263,18 @@ async function createSharingLink(base: string, kind: 'view' | 'embed'): Promise<
     'share',
   );
   const data = (await res.json()) as { id?: unknown; link?: { webUrl?: unknown; type?: unknown } };
-  if (typeof data.id !== 'string' || !PERMISSION_ID.test(data.id) || data.link?.type !== kind) {
+  if (typeof data.id !== 'string' || !PERMISSION_ID.test(data.id)) {
     throw new Error('createLink returned an unexpected permission');
   }
-  return { kind, id: data.id, url: sharingUrl(data.link.webUrl), isNew: res.status === 201 };
+  return { made: { kind, id: data.id, isNew: res.status === 201 }, link: data.link };
 }
 
-/** The ids of the permissions the file has now. */
+/**
+ * The ids of every permission the file has now. Only for a file in the
+ * user's own OneDrive (ownsFiles): anyone else is shown only the ones that
+ * apply to them. A list that can't be read to its end is an error, since
+ * what's missing from it would pass for not being on the file.
+ */
 async function permissionIdsOn(base: string): Promise<Set<string>> {
   const ids = new Set<string>();
   let url: string | null = `${base}/permissions?$select=id`;
@@ -244,20 +283,31 @@ async function permissionIdsOn(base: string): Promise<Set<string>> {
     const res = await graphFetch(url, undefined, 'share');
     const data = (await res.json()) as { value?: Array<{ id?: unknown }>; '@odata.nextLink'?: unknown };
     for (const permission of data.value ?? []) if (typeof permission.id === 'string') ids.add(permission.id);
-    const next = data['@odata.nextLink'];
-    url = typeof next === 'string' && next.startsWith(`${GRAPH_BASE}/`) ? next : null;
+    const next = data['@odata.nextLink'] ?? null;
+    if (next !== null && !(typeof next === 'string' && next.startsWith(`${GRAPH_BASE}/`))) {
+      throw new Error('OneDrive returned an unexpected permissions page');
+    }
+    url = next;
   }
+  if (url) throw new Error('The file has too many permissions to list');
   return ids;
 }
 
 /**
  * Invite one person to view the file, without OneDrive emailing them
  * (spike S3: `requireSignIn` with `sendInvitation: false`). The permission
- * is theirs on this file whoever asks, so `before` (the file's permissions
- * beforehand) says whether this made it. The link it comes with is the
- * file's own address, the same for everyone invited.
+ * is theirs on this file whoever asks, so `before` (every permission on the
+ * file beforehand) says whether this made it. `viewOnly`: it lets them view,
+ * and nothing more; the owner's own address answers with theirs. `viewUrl`:
+ * the address it came with, if it did (S3: the file's `1drv.ms` address,
+ * the same for everyone invited). OneDrive promises one only for sharing
+ * links, so nothing depends on it.
  */
-async function invitePerson(base: string, email: string, before: Set<string>): Promise<Made> {
+async function invitePerson(
+  base: string,
+  email: string,
+  before: Set<string>,
+): Promise<{ made: Made & { email: string }; viewOnly: boolean; viewUrl: string | null }> {
   let res: Response;
   try {
     res = await graphFetch(
@@ -274,21 +324,24 @@ async function invitePerson(base: string, email: string, before: Set<string>): P
     if (err instanceof GraphHttpError && err.status === 400) throw new InviteProblemError([email], 'no-account');
     throw err;
   }
-  const data = (await res.json()) as { value?: Array<{ id?: unknown; roles?: unknown; link?: { webUrl?: unknown } }> };
+  const data = (await res.json()) as { value?: Array<{ id?: unknown; roles?: unknown; link?: { webUrl?: unknown } | null }> };
   const permission = data.value?.length === 1 ? data.value[0] : undefined;
   if (!permission || typeof permission.id !== 'string' || !PERMISSION_ID.test(permission.id)) {
     throw new Error('invite returned an unexpected permission');
   }
-  // View, and nothing more: the owner's own address answers with theirs.
   const roles = permission.roles;
-  if (!Array.isArray(roles) || roles.length !== 1 || roles[0] !== 'read') throw new InviteProblemError([email], 'refused');
-  return { kind: 'invite', id: permission.id, url: sharingUrl(permission.link?.webUrl), isNew: !before.has(permission.id), email };
+  return {
+    made: { kind: 'invite', id: permission.id, isNew: !before.has(permission.id), email },
+    viewOnly: Array.isArray(roles) && roles.length === 1 && roles[0] === 'read',
+    viewUrl: sharingUrlOrNull(permission.link?.webUrl),
+  };
 }
 
 /**
  * Remove one permission. Already gone (the file, or the permission) counts
  * as done. OneDrive answers 400, not 404, for an invite that isn't there
- * (the owner removed it in OneDrive): then the file's list says.
+ * (the owner removed it in OneDrive): then the file's list says, where this
+ * account can see all of it. Elsewhere it stays listed, to try again.
  */
 async function removePermission(release: ReleasedPermission): Promise<void> {
   const base = itemUrl(release.driveId, release.itemId);
@@ -296,7 +349,7 @@ async function removePermission(release: ReleasedPermission): Promise<void> {
     await graphFetch(`${base}/permissions/${encodeURIComponent(release.permissionId)}`, { method: 'DELETE' }, 'share');
   } catch (err) {
     if (isGoneError(err)) return;
-    if (err instanceof GraphHttpError && err.status === 400) {
+    if (err instanceof GraphHttpError && err.status === 400 && (await ownsFiles(release.scopeId))) {
       let ids: Set<string>;
       try {
         ids = await permissionIdsOn(base);
@@ -398,28 +451,43 @@ export interface SharedFile extends LinkFileShare {
   attemptId: string;
 }
 
-/** The permissions a link with this access uses, made (or found) on the file. */
+/**
+ * The permissions a link with this access uses, made (or found) on the file
+ * → where the link sends visitors. Each is recorded as soon as OneDrive
+ * returns it, before the rest of its answer is looked at: whatever goes
+ * wrong from there on (or a tab closed) leaves a record of it.
+ */
 async function makePermissions(
   target: FileTarget,
   base: string,
+  webUrl: unknown,
   report: PermissionReport,
   made: Made[],
   created: Set<string>,
-): Promise<void> {
+): Promise<{ viewUrl: string; embedUrl: string | null }> {
   if (target.access.visibility === 'public') {
-    for (const kind of target.preview ? (['view', 'embed'] as const) : (['view'] as const)) {
-      made.push(await createSharingLink(base, kind));
-      // Kept before anything else goes out: a tab closed from here on
-      // leaves the next refresh a record of it.
+    const make = async (kind: 'view' | 'embed'): Promise<string> => {
+      const { made: permission, link } = await createSharingLink(base, kind);
+      made.push(permission);
       await recordMade(report, made, created);
-    }
-    return;
+      if (link?.type !== kind) throw new Error('createLink returned another kind of link');
+      return sharingUrl(link.webUrl);
+    };
+    const viewUrl = await make('view');
+    return { viewUrl, embedUrl: target.preview ? await make('embed') : null };
   }
+  if (!(await ownsFiles(target.scopeId))) throw new HostOnlyError();
+  // Both addresses are the file's, and OneDrive opens it only for the people
+  // invited. The one that comes with an invite is what S3 saw an invited
+  // person open; the item's own stands in when there's none, and is checked
+  // before anyone is invited, so a link always has somewhere to go.
+  const ownUrl = sharingUrl(webUrl);
+  let inviteUrl: string | null = null;
   const before = await permissionIdsOn(base);
   // Everyone is tried, so the sheet can mark every address without an account at once.
   const noAccount: string[] = [];
   for (const email of target.access.emails) {
-    let invite: Made;
+    let invite: Awaited<ReturnType<typeof invitePerson>>;
     try {
       invite = await invitePerson(base, email, before);
     } catch (err) {
@@ -429,12 +497,15 @@ async function makePermissions(
       }
       throw err;
     }
-    const twin = made.find(other => other.id === invite.id);
+    const twin = made.find(other => other.id === invite.made.id);
     if (twin?.email) throw new InviteProblemError([twin.email, email], 'same-account');
-    made.push(invite);
+    made.push(invite.made);
     await recordMade(report, made, created);
+    if (!invite.viewOnly) throw new InviteProblemError([email], 'refused');
+    inviteUrl ??= invite.viewUrl;
   }
   if (noAccount.length) throw new InviteProblemError(noAccount, 'no-account');
+  return { viewUrl: inviteUrl ?? ownUrl, embedUrl: null };
 }
 
 /**
@@ -459,7 +530,7 @@ export function shareFile<T>(
   return withSharingLock(async () => {
     const { scopeId } = target;
     const place = await placeFor(scopeId);
-    const itemId = await resolveFile(place.root, target.path);
+    const { itemId, webUrl } = await resolveFile(place.root, target.path);
     const base = itemUrl(place.driveId, itemId);
     const report: PermissionReport = {
       attemptId: crypto.randomUUID(),
@@ -470,8 +541,9 @@ export function shareFile<T>(
     };
     const made: Made[] = [];
     const created = new Set<string>();
+    let urls: { viewUrl: string; embedUrl: string | null };
     try {
-      await makePermissions(target, base, report, made, created);
+      urls = await makePermissions(target, base, webUrl, report, made, created);
     } catch (err) {
       // Some were made before the failure (an embed after a view link, the
       // invites before a refused address): don't leave them behind.
@@ -485,9 +557,7 @@ export function shareFile<T>(
         attemptId: report.attemptId,
         driveId: place.driveId,
         itemId,
-        // A view link, or the file's own address that came with the invites.
-        viewUrl: made[0]!.url,
-        embedUrl: made.find(m => m.kind === 'embed')?.url ?? null,
+        ...urls,
         permissions: made.map(m => ({
           permissionId: m.id,
           kind: m.kind,

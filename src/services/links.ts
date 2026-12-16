@@ -301,16 +301,25 @@ export async function changeLinkAccess(link: ShortLink, drop: DropMeta, access: 
       async shared => {
         const { attemptId, ...share } = shared;
         const answer = await changeShortLinkAccess(link, access, { share, attemptId });
-        await changeMirror(links => links.map(other => (sameLink(other, answer.link) ? answer.link : other)));
+        await changeMirror(links => withChanged(links, answer.link));
         return answer;
       },
       answer => answer.release,
     ));
   } else {
     ({ link: changed } = await changeShortLinkAccess(link, access));
-    await changeMirror(links => links.map(other => (sameLink(other, changed) ? changed : other)));
+    await changeMirror(links => withChanged(links, changed));
   }
   return changed;
+}
+
+/**
+ * The list with a changed link in it, unless what's there is newer: the
+ * answer to a change can arrive after a refresh that already saw a later
+ * change from another device.
+ */
+export function withChanged(links: ShortLink[], changed: ShortLink): ShortLink[] {
+  return links.map(other => (sameLink(other, changed) && other.updatedAt <= changed.updatedAt ? changed : other));
 }
 
 /** Whether two entries are the same link: a custom name made again is a new one. */

@@ -318,10 +318,22 @@ Details:
     for any failed create. OneDrive answers `200` whether or not the invite
     is new, so the client lists the file's permissions first, and one
     already there counts as found (`created: false`), like a `200` from
-    `createLink`. An answer with any role but `read` is refused.
+    `createLink`. An answer with any role but `read` is refused. Each
+    permission is recorded before the rest of OneDrive's answer is looked
+    at, so nothing in it can leave an unrecorded invite behind.
+  - The link goes to the address the invite came with. Graph promises one
+    only for sharing links, so without it the link goes to the file's own
+    `webUrl`, which is on `onedrive.live.com` (not yet opened by an invited
+    person).
+  - **Only where the file is in the owner's OneDrive:** the private feed, or
+    a chat they host. Graph shows a guest only the permissions that apply to
+    them, so a guest's app could take the host's own invite for one it made
+    and remove it with the link. (S5 saw a guest list every sharing link on
+    a file, but didn't try invites.) The sheet offers guests public links
+    to their chat files and says why.
   - Deleting an invite that isn't there any more answers `400`, not `404`.
-    The client then lists the file's permissions, and one that isn't listed
-    counts as gone.
+    The client then lists the file's permissions, if the file is in the
+    owner's OneDrive, and one that isn't listed counts as gone.
 - **Why invite and not an anonymous link behind our gate:** the visitor ends
   up holding the OneDrive URL. With an anonymous link they could forward it
   and bypass the named list; with an invite, OneDrive refuses anyone else.
@@ -416,7 +428,8 @@ CREATE TABLE links (
   last_opened_at  INTEGER,
   frozen_at       INTEGER,          -- pro ended
   disabled_at     INTEGER,          -- admin takedown
-  disabled_reason TEXT
+  disabled_reason TEXT,
+  write_id        TEXT              -- from migration 0004: the create or change that last wrote it
 );
 CREATE INDEX links_by_owner ON links(owner, created_at);
 CREATE INDEX links_by_drop  ON links(owner, drop_id);
@@ -457,6 +470,12 @@ CREATE TABLE link_attempts (
   PRIMARY KEY (owner, attempt_id)
 );
 ```
+
+A create or a change of access is one transaction: the write to `links`, then
+its permissions, releases and attempt. Those later statements check that the
+link carries this write's own random `write_id`, so a write that was refused
+changes nothing. A timestamp can't tell them apart: two changes can land in
+the same millisecond.
 
 A new code is inserted only if it's in neither `links` nor `retired_codes`
 (a custom name past its 30 days is removed from `retired_codes` first).
@@ -582,7 +601,8 @@ file (`201`), that they work for strangers, and that the guest can delete
 them again (`204`, effective at once). The guest can also see every
 sharing permission on that file, as OneDrive already allows. So guests get
 the Link action on their own chat file drops, with the leave and removal
-rules under Lifecycle.
+rules under Lifecycle. Those links are public only (phase 4): naming people
+on a file needs the file to be in your own OneDrive.
 
 ## Lifecycle
 

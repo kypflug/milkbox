@@ -408,6 +408,8 @@ interface NewLink {
   /** A file link's create (see link_attempts); null for other kinds. */
   attemptId: string | null;
   now: number;
+  /** This write's own id: see written(). */
+  writeId: string;
 }
 
 /**
@@ -420,8 +422,8 @@ interface NewLink {
 function insertLink(env: Env, code: string, custom: boolean, link: NewLink): D1PreparedStatement {
   return env.DB.prepare(
     `INSERT INTO links (code, custom, owner, drop_id, scope_id, kind, visibility, target_url, text, created_at, updated_at,
-                        embed_url, file_name, file_size, file_mime, od_item_id, od_permissions, allowed_emails)
-     SELECT ?1, ?2, ?3, ?4, ?5, ?6, ?17, ?7, ?8, ?9, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?18
+                        embed_url, file_name, file_size, file_mime, od_item_id, od_permissions, allowed_emails, write_id)
+     SELECT ?1, ?2, ?3, ?4, ?5, ?6, ?17, ?7, ?8, ?9, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?18, ?19
      WHERE NOT EXISTS (SELECT 1 FROM retired_codes WHERE code = ?1)
        AND NOT EXISTS (SELECT 1 FROM link_attempts WHERE owner = ?3 AND attempt_id = ?16)
      RETURNING ${VIEW_COLUMNS}`,
@@ -444,16 +446,18 @@ function insertLink(env: Env, code: string, custom: boolean, link: NewLink): D1P
     link.attemptId,
     link.access.visibility,
     link.access.visibility === 'private' ? JSON.stringify(link.access.emails) : null,
+    link.writeId,
   );
 }
 
 /**
- * SQL: the link this create or change wrote, by its code, owner, createdAt
- * and the updatedAt it was written with (?1 owner, then the given indexes),
- * so the statements after the write take effect only if it did.
+ * SQL: whether this create's or change's own write went through: the link
+ * (its code and write id as the given parameters, ?1 the owner) carries its
+ * id. The statements after a write are gated on this, not on its timestamp,
+ * which another write in the same millisecond can share.
  */
-function written(code: string, created: string, updated: string): string {
-  return `EXISTS (SELECT 1 FROM links WHERE code = ${code} AND owner = ?1 AND created_at = ${created} AND updated_at = ${updated})`;
+function written(code: string, writeId: string): string {
+  return `EXISTS (SELECT 1 FROM links WHERE code = ${code} AND owner = ?1 AND write_id = ${writeId})`;
 }
 
 /**
@@ -468,20 +472,20 @@ function written(code: string, created: string, updated: string): string {
  */
 function permissionStatements(
   env: Env,
-  link: { code: string; owner: string; createdAt: number; updatedAt: number; attemptId: string | null },
+  link: { code: string; owner: string; writeId: string; now: number; attemptId: string | null },
   file: { scopeId: string; driveId: string | null; itemId: string; permissions: FileShare['permissions'] },
 ): D1PreparedStatement[] {
   const attempt = env.DB.prepare(
     `INSERT INTO link_attempts (owner, attempt_id, state, at)
-     SELECT ?1, ?2, 'made', ?5
-     WHERE ?2 IS NOT NULL AND ${written('?3', '?4', '?5')}
+     SELECT ?1, ?2, 'made', ?3
+     WHERE ?2 IS NOT NULL AND ${written('?4', '?5')}
      ON CONFLICT (owner, attempt_id) DO NOTHING`,
-  ).bind(link.owner, link.attemptId, link.code, link.createdAt, link.updatedAt);
+  ).bind(link.owner, link.attemptId, link.now, link.code, link.writeId);
   const permissions = file.permissions.map(permission =>
     env.DB.prepare(
       `INSERT INTO od_permissions (owner, item_id, permission_id, scope_id, drive_id, adopted, released_at)
        SELECT ?1, ?2, ?3, ?4, ?5, ?6, NULL
-       WHERE ${written('?7', '?8', '?9')}
+       WHERE ${written('?7', '?8')}
        ON CONFLICT (owner, item_id, permission_id) DO UPDATE SET
          adopted = min(od_permissions.adopted, excluded.adopted),
          released_at = NULL,
@@ -495,8 +499,7 @@ function permissionStatements(
       file.driveId,
       permission.created ? 0 : 1,
       link.code,
-      link.createdAt,
-      link.updatedAt,
+      link.writeId,
     ),
   );
   return [...permissions, attempt];
@@ -507,7 +510,7 @@ function newLinkPermissions(env: Env, code: string, link: NewLink): D1PreparedSt
   if (!link.file) return [];
   return permissionStatements(
     env,
-    { code, owner: link.owner, createdAt: link.now, updatedAt: link.now, attemptId: link.attemptId },
+    { code, owner: link.owner, writeId: link.writeId, now: link.now, attemptId: link.attemptId },
     link.file,
   );
 }
@@ -615,6 +618,7 @@ export async function createLink(request: Request, env: Env, creator: Creator): 
     file: null,
     attemptId: null,
     now,
+    writeId: crypto.randomUUID(),
   };
   if (file) {
     if (typeof body.attemptId !== 'string' || !ATTEMPT_ID.test(body.attemptId)) throw new HttpError(400, 'bad-file');
@@ -843,10 +847,10 @@ export async function changeAccess(request: Request, env: Env, creator: Creator,
   // Counted with creates: a file link's change makes OneDrive permissions too.
   if ((await countCreate(env, creator.oid, now)) > CREATES_PER_WINDOW) throw new HttpError(429, 'too-many-links');
 
-  // The write moves updated_at to `now`, which marks it: the statements
-  // after it take effect only if it did (see written()).
+  // Marks this write, so the statements after it take effect only if it went through.
+  const writeId = crypto.randomUUID();
   const update = env.DB.prepare(
-    `UPDATE links SET visibility = ?4, allowed_emails = ?5, updated_at = ?6,
+    `UPDATE links SET visibility = ?4, allowed_emails = ?5, updated_at = ?6, write_id = ?12,
        target_url = CASE WHEN kind = 'file' THEN ?7 ELSE target_url END,
        embed_url = CASE WHEN kind = 'file' THEN ?8 ELSE embed_url END,
        od_permissions = CASE WHEN kind = 'file' THEN ?9 ELSE od_permissions END
@@ -866,20 +870,28 @@ export async function changeAccess(request: Request, env: Env, creator: Creator,
     share ? storedPermissions(share.permissions) : null,
     expected,
     attemptId,
+    writeId,
   );
   const statements = [update];
   if (share) {
-    const marker = { code, owner: creator.oid, createdAt: created, updatedAt: now, attemptId };
-    statements.push(...permissionStatements(env, marker, { scopeId: row.scope_id, ...share }));
+    const write = { code, owner: creator.oid, writeId, now, attemptId };
+    statements.push(...permissionStatements(env, write, { scopeId: row.scope_id, ...share }));
     // Its old permissions, now that the link lists its new ones: released if
     // no live link uses them, forgotten if adopted, as after a revoke.
     const old = JSON.stringify(permissionIdsOf(row.od_permissions));
     const oldUnused = `owner = ?1 AND item_id = ?2 AND permission_id IN (SELECT value FROM json_each(?3))
-      AND NOT ${usedByLiveLink(null)} AND ${written('?4', '?5', '?6')}`;
-    const bind = (statement: D1PreparedStatement) => statement.bind(creator.oid, share.itemId, old, code, created, now);
+      AND NOT ${usedByLiveLink(null)} AND ${written('?4', '?5')}`;
     statements.push(
-      bind(env.DB.prepare(`UPDATE od_permissions SET released_at = ?6 WHERE adopted = 0 AND released_at IS NULL AND ${oldUnused}`)),
-      bind(env.DB.prepare(`DELETE FROM od_permissions WHERE adopted = 1 AND ${oldUnused}`)),
+      env.DB.prepare(
+        `UPDATE od_permissions SET released_at = ?6 WHERE adopted = 0 AND released_at IS NULL AND ${oldUnused}`,
+      ).bind(creator.oid, share.itemId, old, code, writeId, now),
+      env.DB.prepare(`DELETE FROM od_permissions WHERE adopted = 1 AND ${oldUnused}`).bind(
+        creator.oid,
+        share.itemId,
+        old,
+        code,
+        writeId,
+      ),
       ledgerStatement(env, creator.oid),
     );
   }

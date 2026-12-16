@@ -64,7 +64,8 @@ built as an installable PWA. Live at [milkbox.stuntcamp.app](https://milkbox.stu
   can change that later. For a file, your browser puts OneDrive's own
   sharing on it to match: an "anyone with the link" sharing link, or an
   invite for each person you name (OneDrive doesn't email them). The file
-  stays in your OneDrive.
+  stays in your OneDrive. In a shared chat, only the host can name people on
+  a file, since that's whose OneDrive it's in.
 - **What `mb.direct` keeps** for all this: your Microsoft account id and
   display name and, for each link, the address, text or file details it
   shows, the addresses of the people it names, the OneDrive address it opens

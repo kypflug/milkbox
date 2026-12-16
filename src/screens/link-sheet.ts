@@ -19,7 +19,7 @@ import { showToast } from '../components/toast';
 import { ConsentRequiredError, getUserEmail } from '../services/auth';
 import { startLinkConsent } from '../services/chat-flows';
 import { GraphHttpError } from '../services/graph';
-import { FileGoneError, InviteProblemError } from '../services/link-sharing';
+import { FileGoneError, HostOnlyError, InviteProblemError, ownsFiles } from '../services/link-sharing';
 import {
   checkLinkName,
   EMAIL,
@@ -42,6 +42,7 @@ import {
   refreshLinks,
   revokeLink,
   sameLink,
+  withChanged,
 } from '../services/links';
 import type { DropMeta } from '../types';
 import { escapeAttr, escapeHtml } from '../utils/storage';
@@ -96,6 +97,7 @@ export function describeLinkError(err: unknown): string {
     }
   }
   if (err instanceof FileGoneError) return 'This drop’s file isn’t in OneDrive any more, so it can’t be shared.';
+  if (err instanceof HostOnlyError) return HOST_ONLY_TEXT;
   if (err instanceof InviteProblemError) {
     const [first = '', second = ''] = err.emails;
     switch (err.reason) {
@@ -179,6 +181,9 @@ function createIntro(drop: DropMeta, named: boolean): string {
 
 // ─── who can open it ───
 
+/** A guest can't see who else a chat's file is shared with, so can't name people on it safely (link-sharing.ts). */
+const HOST_ONLY_TEXT = 'Only this chat’s host can share its files with named people.';
+
 const PROBLEM_TEXT: Record<InviteProblemError['reason'], string> = {
   'no-account': 'No Microsoft account for this address',
   'same-account': 'The same Microsoft account as another address here',
@@ -192,6 +197,7 @@ function accessPickerHtml(id: string): string {
       <legend class="chat-field-label" data-legend>Who can open it</legend>
       <label class="link-access-option"><input type="radio" name="${id}-access" value="public" checked> Anyone with the link</label>
       <label class="link-access-option"><input type="radio" name="${id}-access" value="private"> Only people I name</label>
+      <p class="chat-modal-hint" data-host-only hidden>${HOST_ONLY_TEXT}</p>
     </fieldset>
     <div class="link-people" data-people hidden>
       <ul class="link-chips" data-chips aria-label="People who can open it" hidden></ul>
@@ -213,6 +219,8 @@ interface AccessPicker {
   set(access: LinkAccess): void;
   /** Mark the addresses OneDrive wouldn't invite, until they're removed. */
   markProblem(err: InviteProblemError): void;
+  /** A file in a chat someone else hosts: it can't name people, and says why. */
+  hostOnly(): void;
 }
 
 function bindAccessPicker(root: HTMLElement, id: string, onChange: () => void): AccessPicker {
@@ -321,6 +329,10 @@ function bindAccessPicker(root: HTMLElement, id: string, onChange: () => void): 
     markProblem(err) {
       for (const email of err.emails) problems.set(email, PROBLEM_TEXT[err.reason]);
       draw();
+    },
+    hostOnly() {
+      for (const radio of radios) radio.disabled = radio.value === 'private' && !radio.checked;
+      root.querySelector<HTMLElement>('[data-host-only]')!.hidden = false;
     },
   };
 }
@@ -633,7 +645,7 @@ export function showLinkSheet(drop: DropMeta, scopeId: string): void {
     updateSave();
     try {
       const changed = await changeLinkAccess(link, drop, access);
-      links = links.map(other => (sameLink(other, changed) ? changed : other));
+      links = withChanged(links, changed);
       editing = null;
       draw();
       showToast('Access changed');
@@ -727,6 +739,10 @@ export function showLinkSheet(drop: DropMeta, scopeId: string): void {
   const unsubscribeLinks = onLinksChange(() => void reload());
 
   void (async () => {
+    if (isFile && !(await ownsFiles(scopeId))) {
+      picker.hostOnly();
+      accessPicker.hostOnly();
+    }
     const seq = ++reloadSeq;
     const fresh = await linksForDrop(scopeId, drop.id);
     if (seq !== reloadSeq) return;
