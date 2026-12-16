@@ -34,6 +34,9 @@ import { getAccountId } from '../services/auth';
 import { showToast } from '../components/toast';
 import { putShareInbox } from '../services/share-inbox';
 import { iconArrowDown, iconBottle, iconChevronDown, iconClose } from '../components/icons';
+import { dropKey, getLinkState, onLinksChange } from '../services/links';
+import { onProChange } from '../services/pro';
+import { showLinkSheet } from './link-sheet';
 import { createLimiter } from '../utils/limit';
 
 const PAGE_SIZE = 100;
@@ -427,6 +430,12 @@ export async function renderFeed(
     return { canEdit: own, canDelete: own || scope.role === 'host' };
   }
 
+  /** Short links (Pro): drops you wrote, URL and text for now, once they're sent. */
+  function canShortLink(record: DropRecord, wrote: boolean): boolean {
+    const { kind } = record.meta;
+    return wrote && !record.state && (kind === 'link' || kind === 'text');
+  }
+
   /** This screen has been taken down. A refresh can still be under way. */
   let left = false;
   /**
@@ -451,10 +460,11 @@ export async function renderFeed(
       pendingRefresh = { ...(pendingRefresh ?? {}), ...opts };
       return;
     }
-    const [loadedFeed, profiles, me] = await Promise.all([
+    const [loadedFeed, profiles, me, links] = await Promise.all([
       coordinator.loadFeed(scopeId),
       isChat ? Promise.resolve([] as DeviceProfile[]) : coordinator.loadDeviceProfiles(),
       mePromise,
+      getLinkState(),
     ]);
     feed = loadedFeed;
     const deviceLabels = buildDeviceLabels(profiles);
@@ -505,6 +515,9 @@ export async function renderFeed(
           side: own ? 'sent' : 'received',
           attributionLabel,
           ...permsFor(own),
+          // `own` is this device's drops in the private feed; all of them are yours.
+          canLink: links.canLink && canShortLink(record, isChat ? own : true),
+          linked: links.liveByDrop.has(dropKey(scopeId, record.meta.id)),
         };
         html += renderDropCard(record, presentation);
       }
@@ -967,6 +980,9 @@ export async function renderFeed(
       case 'delete':
         if (perms.canDelete) scheduleDelete(record);
         break;
+      case 'short-link':
+        if (canShortLink(record, own) && (await getLinkState()).canLink) showLinkSheet(record.meta, scopeId);
+        break;
       case 'retry':
       case 'discard':
         // A refused or failed write leaves the row and its card as they were.
@@ -1270,6 +1286,10 @@ export async function renderFeed(
     }
   });
   teardownFns.push(offCoordinator);
+
+  // Pro turned on or off, or a link made or revoked (here, in Settings, or
+  // by a refresh): the Link action and the LINKED tags follow.
+  teardownFns.push(onLinksChange(scheduleRefresh), onProChange(scheduleRefresh));
 
   const offBroadcast = onBroadcast(event => {
     if (event.type === 'sync-complete' || event.type === 'drop-mutated') {

@@ -1,0 +1,106 @@
+/**
+ * The pages visitors see at mb.direct. They show nothing about who made a
+ * link: no name, no email. Styles and the one script are the Worker's own
+ * files under /_/ (public/_/), so the CSP allows nothing else.
+ */
+
+export function escapeHtml(value: string): string {
+  return value
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;')
+    .replace(/'/g, '&#39;');
+}
+
+/** Milkbox's bottle, as in the app (src/components/icons.ts). */
+const BOTTLE = `<svg viewBox="0 0 24 24" width="1em" height="1em" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M9 3h6M9.5 3v3l-2 3.5V19a2 2 0 0 0 2 2h5a2 2 0 0 0 2-2V9.5l-2-3.5V3"/><path d="M7.5 13h9"/></svg>`;
+
+const MILKBOX_URL = 'https://milkbox.stuntcamp.app';
+
+interface Shell {
+  title: string;
+  body: string;
+  /** Open Graph description, for link previews. */
+  description?: string;
+  /** Load the page script (Copy). */
+  script?: boolean;
+}
+
+function shell({ title, body, description, script }: Shell): string {
+  const t = escapeHtml(title);
+  const og = description
+    ? `
+<meta property="og:title" content="${t}">
+<meta property="og:description" content="${escapeHtml(description)}">
+<meta property="og:site_name" content="Milkbox">
+<meta name="twitter:card" content="summary">`
+    : '';
+  return `<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="color-scheme" content="light dark">
+<meta name="robots" content="noindex">
+<title>${t}</title>${og}
+<link rel="icon" href="/_/favicon.svg" type="image/svg+xml">
+<link rel="stylesheet" href="/_/landing.css">${script ? '\n<script src="/_/landing.js" defer></script>' : ''}
+<body>
+<main class="lp-sheet">
+<header class="lp-head"><span class="lp-mark">${BOTTLE}</span><span class="lp-brand">Milkbox</span></header>
+${body}
+</main>
+<footer class="lp-foot">Shared with <a href="${MILKBOX_URL}">Milkbox</a> · <a href="/">mb.direct</a></footer>
+</body>
+</html>
+`;
+}
+
+function message(title: string, lines: string[]): string {
+  return shell({
+    title: `${title} · mb.direct`,
+    body: `<h1 class="lp-title">${escapeHtml(title)}</h1>\n${lines.map(line => `<p class="lp-message">${line}</p>`).join('\n')}`,
+  });
+}
+
+export const HOME_PAGE = message('mb.direct', [
+  `This is where <a href="${MILKBOX_URL}">Milkbox</a> short links live.`,
+]);
+
+export const NOT_FOUND_PAGE = message('Nothing here', ['There’s no link at this address. Check it and try again.']);
+export const GONE_PAGE = message('This link no longer exists', ['Whoever shared it has taken it down.']);
+export const EXPIRED_PAGE = message('This link has expired', ['Ask whoever shared it for a new one.']);
+export const DISABLED_PAGE = message('This link has been disabled', ['It broke mb.direct’s rules, so it no longer opens.']);
+
+/**
+ * Bare URLs in already-escaped text become links. Trailing punctuation stays
+ * text, so "see https://example.com." doesn't take the full stop along.
+ * The match can't contain a quote (escaped as an entity), so it can't leave
+ * the attribute.
+ */
+function linkify(escaped: string): string {
+  return escaped.replace(/https?:\/\/[^\s<]+/g, match => {
+    const trail = /[.,!?:)\]]+$/.exec(match)?.[0] ?? '';
+    const url = trail ? match.slice(0, -trail.length) : match;
+    if (!url.replace(/^https?:\/\//, '')) return match;
+    return `<a href="${url}" rel="noopener nofollow ugc">${url}</a>${trail}`;
+  });
+}
+
+function clip(value: string, max: number): string {
+  return value.length > max ? `${value.slice(0, max - 1).trimEnd()}…` : value;
+}
+
+/** A public text link: the text, whitespace kept, URLs linked, and Copy. */
+export function textPage(text: string): string {
+  const firstLine = text.split('\n').map(line => line.trim()).find(Boolean) ?? '';
+  const title = clip(firstLine, 80) || 'A note shared with Milkbox';
+  const description = clip(text.replace(/\s+/g, ' ').trim(), 200);
+  return shell({
+    title,
+    description,
+    script: true,
+    body: `<div class="lp-text" id="lp-text">${linkify(escapeHtml(text))}</div>
+<div class="lp-actions"><button class="lp-button" type="button" data-copy="lp-text" hidden>Copy</button></div>`,
+  });
+}

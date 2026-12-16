@@ -17,7 +17,9 @@ built as an installable PWA. Live at [milkbox.stuntcamp.app](https://milkbox.stu
   Graph with the minimal `Files.ReadWrite.AppFolder` scope. There is no
   server for your feed or your chats — the app is static files, and your
   drops go only between your browser and OneDrive. The one exception is
-  Milkbox Pro, below, and nothing reaches it unless you turn Pro on.
+  Milkbox Pro's short links, below: what a link points to, and a text
+  drop's text, is stored by Milkbox's link service at `mb.direct`. Nothing
+  reaches it unless you turn Pro on.
 - **Each drop is a tiny JSON** (`drops/<ulid>.json`) tracked by the Graph
   delta API; file payloads live beside them (`files/<ulid>/…`), uploaded
   resumably in 10 MiB chunks when large. Device profiles live separately in
@@ -49,11 +51,18 @@ built as an installable PWA. Live at [milkbox.stuntcamp.app](https://milkbox.stu
   code in Settings › Pro. It's the one part of Milkbox with a server: a
   Cloudflare Worker at `mb.direct` ([`links-worker/`](links-worker)). Turning
   it on asks Microsoft, once, for a token that works only with that service
-  and can't read your OneDrive. `mb.direct` then keeps your Microsoft account
-  id and display name. Settings › Pro deletes them, except that the id stays
-  on the code you redeemed, because that is what makes you Pro. It never
-  receives your files or a OneDrive token. Pro will add short links for drops
-  you choose; this release adds only the codes.
+  and can't read your OneDrive.
+- **Pro makes short links** for your link and text drops:
+  `mb.direct/k7q2xm4p`, or a name you choose. Anyone with one can open it: a
+  link drop's goes straight to its address, and a text drop's shows the text
+  on a page at `mb.direct`. For that, `mb.direct` keeps your Microsoft
+  account id and display name and, for each link, the address or text it
+  shows and how often it was opened. It keeps nothing about who opens a
+  link, and it never receives your files or a OneDrive token. A link holds a
+  copy of its drop as it was when you made it, so editing or deleting the
+  drop doesn't change it: revoke it from the drop or in Settings › Pro, which
+  can also delete every link and the rest of what `mb.direct` keeps. The id
+  stays only on the code you redeemed, because that is what makes you Pro.
 
 ## Development
 
@@ -153,6 +162,7 @@ from it and drift silently, so a palette change has to update all of them:
 - `art/icon-master.svg`, `art/social-card.html` — inlined so they render
   standalone
 - `scripts/generate-images.ts` — the icon background
+- `links-worker/public/_/landing.css` — the pages at `mb.direct`, per theme
 - stuntcamp's `registry/apps/milkbox.json` — `accent`
 
 Ink and accent steps are held to WCAG 4.5:1 against `--surface`,
@@ -168,6 +178,8 @@ guidance. Report vulnerabilities privately as described in
 ## Stack
 
 Vanilla TypeScript + Vite + vite-plugin-pwa. The runtime dependencies are
-`@azure/msal-browser` and `qrcode` (for invite QR codes). Fonts are
-self-hosted Schibsted Grotesk and Commit
-Mono (both SIL OFL — license texts ship in `public/fonts/`).
+`@azure/msal-browser` and `qrcode` (for invite and short-link QR codes).
+Fonts are self-hosted Schibsted Grotesk and Commit
+Mono (both SIL OFL — license texts ship in `public/fonts/`); the pages at
+`mb.direct` carry their own copy of Schibsted Grotesk, with its license, in
+`links-worker/public/_/fonts/`.

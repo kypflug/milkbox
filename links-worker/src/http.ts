@@ -17,9 +17,13 @@ const BASE_HEADERS: Record<string, string> = {
   'Referrer-Policy': 'no-referrer',
 };
 
-/** Pages carry no script and load nothing; phase 2 adds the Worker's own CSS. */
+/**
+ * Pages load only the Worker's own files: its stylesheet, font and icon, and on
+ * pages that need it its one script. Nothing inline, nothing from elsewhere.
+ */
 const PAGE_CSP =
-  "default-src 'none'; style-src 'unsafe-inline'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'";
+  "default-src 'none'; style-src 'self'; font-src 'self'; img-src 'self'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'";
+const SCRIPT_PAGE_CSP = `${PAGE_CSP}; script-src 'self'`;
 
 export function json(body: unknown, status = 200): Response {
   return new Response(JSON.stringify(body), {
@@ -39,15 +43,20 @@ export function text(body: string, status = 200): Response {
   });
 }
 
-export function page(body: string, status = 200): Response {
+export function page(body: string, status = 200, opts: { script?: boolean } = {}): Response {
   return new Response(body, {
     status,
     headers: {
       ...BASE_HEADERS,
       'Content-Type': 'text/html; charset=utf-8',
-      'Content-Security-Policy': PAGE_CSP,
+      'Content-Security-Policy': opts.script ? SCRIPT_PAGE_CSP : PAGE_CSP,
     },
   });
+}
+
+/** A short link's redirect. `no-referrer` (in BASE_HEADERS) keeps the code from the destination. */
+export function redirect(location: string): Response {
+  return new Response(null, { status: 302, headers: { ...BASE_HEADERS, Location: location } });
 }
 
 export function errorJson(err: HttpError): Response {

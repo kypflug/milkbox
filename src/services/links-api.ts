@@ -198,3 +198,156 @@ export async function revokeCode(id: string): Promise<void> {
   if (!CODE_ID.test(id)) throw new LinksShapeError('Not a code id');
   await linksFetch(`/api/admin/codes/${id}/revoke`, { method: 'POST' });
 }
+
+// ─── short links ───
+
+const LINK_CODE = /^[a-z0-9-]{3,32}$/;
+const DROP_ID = /^[0-7][0-9A-HJKMNP-TV-Z]{25}$/;
+const SCOPE_ID = /^(?:private|chat:[0-7][0-9A-HJKMNP-TV-Z]{25})$/;
+const LINKS_CURSOR = /^\d{1,16}\.[a-z0-9-]{3,32}$/;
+/** Pages of 500: more than this many is a service gone wrong, not a list. */
+const MAX_LINK_PAGES = 50;
+
+export type ShortLinkKind = 'url' | 'text' | 'file';
+
+/** One of the account's short links, as mb.direct describes it to its owner. */
+export interface ShortLink {
+  code: string;
+  /** A name the owner chose, rather than a random code. */
+  custom: boolean;
+  dropId: string;
+  scopeId: string;
+  kind: ShortLinkKind;
+  visibility: 'public' | 'private';
+  /** URL links: where it goes. */
+  url: string | null;
+  /** Text links: the start of the text. */
+  excerpt: string | null;
+  createdAt: number;
+  updatedAt: number;
+  expiresAt: number | null;
+  /** Approximate: link-preview bots are left out where they're recognised. */
+  opens: number;
+  lastOpenedAt: number | null;
+  frozenAt: number | null;
+  disabledAt: number | null;
+  disabledReason: string | null;
+}
+
+/** The address a link is shared as. */
+export function shortUrlFor(code: string): string {
+  return `${LINKS_ORIGIN}/${code}`;
+}
+
+/** The same, without the scheme, for showing. */
+export function shortUrlLabel(code: string): string {
+  return shortUrlFor(code).replace(/^https?:\/\//, '');
+}
+
+export function validateShortLink(value: unknown): ShortLink {
+  if (!isRecord(value)) fail('link');
+  const { code, dropId, scopeId, kind, visibility } = value;
+  if (typeof code !== 'string' || !LINK_CODE.test(code)) fail('link');
+  if (typeof dropId !== 'string' || !DROP_ID.test(dropId)) fail('link');
+  if (typeof scopeId !== 'string' || !SCOPE_ID.test(scopeId)) fail('link');
+  if (kind !== 'url' && kind !== 'text' && kind !== 'file') fail('link');
+  if (visibility !== 'public' && visibility !== 'private') fail('link');
+  if (typeof value.custom !== 'boolean') fail('link');
+  const url = optionalText(value.url, 2_048, 'link');
+  if (url !== null && !/^https?:\/\//i.test(url)) fail('link');
+  const opens = value.opens;
+  if (typeof opens !== 'number' || !Number.isInteger(opens) || opens < 0) fail('link');
+  return {
+    code,
+    custom: value.custom,
+    dropId,
+    scopeId,
+    kind,
+    visibility,
+    url,
+    // 200 characters, which can be 400 UTF-16 units.
+    excerpt: optionalText(value.excerpt, 400, 'link'),
+    createdAt: timestamp(value.createdAt, 'link'),
+    updatedAt: timestamp(value.updatedAt, 'link'),
+    expiresAt: optionalTimestamp(value.expiresAt, 'link'),
+    opens,
+    lastOpenedAt: optionalTimestamp(value.lastOpenedAt, 'link'),
+    frozenAt: optionalTimestamp(value.frozenAt, 'link'),
+    disabledAt: optionalTimestamp(value.disabledAt, 'link'),
+    disabledReason: optionalText(value.disabledReason, 500, 'link'),
+  };
+}
+
+/** Every link the account has, newest first, fetched a page at a time. */
+export async function listShortLinks(): Promise<ShortLink[]> {
+  const links: ShortLink[] = [];
+  let before: string | null = null;
+  for (let pages = 0; pages < MAX_LINK_PAGES; pages++) {
+    const value = await linksFetch(`/api/links${before ? `?before=${encodeURIComponent(before)}` : ''}`);
+    if (!isRecord(value) || !Array.isArray(value.links)) fail('link list');
+    links.push(...value.links.map(validateShortLink));
+    const next = value.next;
+    if (next === null || next === undefined) return links;
+    if (typeof next !== 'string' || !LINKS_CURSOR.test(next) || next === before) fail('link list');
+    before = next;
+  }
+  fail('link list');
+}
+
+export interface NewShortLink {
+  kind: 'url' | 'text';
+  dropId: string;
+  scopeId: string;
+  /** A custom name, or none for a random code. */
+  name?: string;
+  url?: string;
+  text?: string;
+}
+
+export async function createShortLink(input: NewShortLink): Promise<ShortLink> {
+  const body: Json = {
+    kind: input.kind,
+    visibility: 'public',
+    dropId: input.dropId,
+    scopeId: input.scopeId,
+    ...(input.name ? { name: input.name } : {}),
+    ...(input.kind === 'url' ? { url: input.url ?? '' } : { text: input.text ?? '' }),
+  };
+  return validateShortLink(await linksFetch('/api/links', { method: 'POST', body }));
+}
+
+/** OneDrive permissions a revoke left unused, for the client to remove (file links). */
+export interface ReleasedPermission {
+  itemId: string;
+  permissionId: string;
+}
+
+export async function deleteShortLink(code: string): Promise<ReleasedPermission[]> {
+  if (!LINK_CODE.test(code)) throw new LinksShapeError('Not a link code');
+  const value = await linksFetch(`/api/links/${code}`, { method: 'DELETE' });
+  if (!isRecord(value) || !Array.isArray(value.release)) fail('revoke');
+  return value.release.map(entry => {
+    if (!isRecord(entry)) fail('revoke');
+    return {
+      itemId: shortText(entry.itemId, 200, 'revoke'),
+      permissionId: shortText(entry.permissionId, 500, 'revoke'),
+    };
+  });
+}
+
+export type NameUnavailable = 'malformed' | 'reserved' | 'taken' | 'held';
+
+export interface NameCheck {
+  available: boolean;
+  reason: NameUnavailable | null;
+}
+
+export async function checkLinkName(name: string): Promise<NameCheck> {
+  const value = await linksFetch(`/api/names/${encodeURIComponent(name)}`);
+  if (!isRecord(value) || typeof value.available !== 'boolean') fail('name check');
+  const reason = value.reason ?? null;
+  if (reason !== null && reason !== 'malformed' && reason !== 'reserved' && reason !== 'taken' && reason !== 'held') {
+    fail('name check');
+  }
+  return { available: value.available, reason };
+}
