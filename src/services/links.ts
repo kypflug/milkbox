@@ -49,8 +49,10 @@ function notify(): void {
  * - A refresh that read `rev` before the bump either writes first (and the
  *   change is then applied on top of its list) or finds `rev` moved and
  *   lists again. Its check and write hold the lock, so nothing lands between.
- * - A create whose response arrives after another change (in any tab) can't
- *   know whether that change was a revoke of this very link, so it re-lists.
+ * - A create whose response arrives after any other write (a change, or a
+ *   refresh that may already have seen this link revoked on another device)
+ *   can't know whether the link is still live, so it re-lists. `gen` counts
+ *   every write for that.
  *
  * What's left heals at the next refresh (launch, focus, Settings): a tab
  * closed between mb.direct committing and the mirror being written, and,
@@ -60,12 +62,15 @@ interface Mirror {
   links: ShortLink[];
   /** Bumped by every create and revoke, in any tab. */
   rev: number;
+  /** Bumped by every write, refreshes too. */
+  gen: number;
 }
 
 async function readMirror(): Promise<Mirror> {
   const raw = await getSetting<unknown>(LINKS_KEY);
-  if (!raw || typeof raw !== 'object' || !Array.isArray((raw as { links?: unknown }).links)) return { links: [], rev: 0 };
-  const rev = (raw as { rev?: unknown }).rev;
+  if (!raw || typeof raw !== 'object' || !Array.isArray((raw as { links?: unknown }).links)) return { links: [], rev: 0, gen: 0 };
+  const { rev, gen } = raw as { rev?: unknown; gen?: unknown };
+  const count = (value: unknown) => (typeof value === 'number' && Number.isSafeInteger(value) ? value : 0);
   const links: ShortLink[] = [];
   for (const entry of (raw as { links: unknown[] }).links) {
     try {
@@ -74,7 +79,7 @@ async function readMirror(): Promise<Mirror> {
       /* written by another build, or damaged: the next refresh replaces it */
     }
   }
-  return { links, rev: typeof rev === 'number' && Number.isSafeInteger(rev) ? rev : 0 };
+  return { links, rev: count(rev), gen: count(gen) };
 }
 
 /** The mirrored links, newest first; empty when there are none (or Pro was never on). */
@@ -99,7 +104,7 @@ function withMirrorLock<T>(task: () => Promise<T>): Promise<T> {
 }
 
 async function writeMirror(mirror: Mirror): Promise<void> {
-  await putSetting(LINKS_KEY, { links: mirror.links, rev: mirror.rev, checkedAt: Date.now() });
+  await putSetting(LINKS_KEY, { links: mirror.links, rev: mirror.rev, gen: mirror.gen, checkedAt: Date.now() });
   notify();
   postBroadcast({ type: 'links-changed' });
 }
@@ -113,7 +118,7 @@ onBroadcast(event => {
 function changeMirror(change: (links: ShortLink[]) => ShortLink[]): Promise<void> {
   return withMirrorLock(async () => {
     const mirror = await readMirror();
-    await writeMirror({ links: change(mirror.links), rev: mirror.rev + 1 });
+    await writeMirror({ links: change(mirror.links), rev: mirror.rev + 1, gen: mirror.gen + 1 });
   });
 }
 
@@ -188,8 +193,9 @@ export function refreshLinks(): Promise<void> {
           return;
         }
         const wrote = await withMirrorLock(async () => {
-          if ((await readMirror()).rev !== started) return false;
-          await writeMirror({ links, rev: started });
+          const current = await readMirror();
+          if (current.rev !== started) return false;
+          await writeMirror({ links, rev: started, gen: current.gen + 1 });
           return true;
         });
         if (!wrote) again = true;
@@ -208,17 +214,22 @@ onProChange(() => void refreshLinks());
 
 /** Create a link (it needs a connection; nothing is queued) and add it to the mirror. */
 export async function createLink(input: NewShortLink): Promise<ShortLink> {
-  const sent = (await readMirror()).rev;
+  const sent = (await readMirror()).gen;
   const link = await createShortLink(input);
   let overlapped = false;
   await withMirrorLock(async () => {
     const mirror = await readMirror();
-    overlapped = mirror.rev !== sent;
-    await writeMirror({ links: [link, ...mirror.links.filter(other => other.code !== link.code)], rev: mirror.rev + 1 });
+    overlapped = mirror.gen !== sent;
+    await writeMirror({
+      links: [link, ...mirror.links.filter(other => other.code !== link.code)],
+      rev: mirror.rev + 1,
+      gen: mirror.gen + 1,
+    });
   });
-  // Another create or revoke landed while this one was on its way, perhaps
-  // in a tab that had already listed this link and revoked it. The mirror
-  // could now show a link that's gone, so check with mb.direct.
+  // Something else wrote the mirror while this was on its way: a revoke from
+  // a tab that had already listed this link, or a refresh that saw it
+  // revoked on another device. It could now show a link that's gone, so
+  // check with mb.direct.
   if (overlapped) void refreshLinks();
   return link;
 }
