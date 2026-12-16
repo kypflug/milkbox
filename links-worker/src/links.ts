@@ -71,10 +71,10 @@ function linkView(row: LinkRow) {
   };
 }
 
-const SELECT_VIEW = `SELECT code, custom, drop_id, scope_id, kind, visibility, target_url,
+const VIEW_COLUMNS = `code, custom, drop_id, scope_id, kind, visibility, target_url,
        substr(text, 1, ${EXCERPT_CHARS}) AS excerpt, created_at, updated_at, expires_at, opens,
-       last_opened_at, frozen_at, disabled_at, disabled_reason
-  FROM links`;
+       last_opened_at, frozen_at, disabled_at, disabled_reason`;
+const SELECT_VIEW = `SELECT ${VIEW_COLUMNS} FROM links`;
 
 async function requirePro(env: Env, creator: Creator): Promise<void> {
   if (!(await entitlement(env, creator.oid)).pro) throw new HttpError(403, 'not-pro');
@@ -149,12 +149,17 @@ interface NewLink {
   now: number;
 }
 
-/** The insert, refused (0 changes) while the code is retired. */
+/**
+ * The insert, refused (no row) while the code is retired. It returns the
+ * row it wrote, so the reply is this link: a lookup by code afterwards could
+ * find a different one if the name were revoked and made again meanwhile.
+ */
 function insertLink(env: Env, code: string, custom: boolean, link: NewLink): D1PreparedStatement {
   return env.DB.prepare(
     `INSERT INTO links (code, custom, owner, drop_id, scope_id, kind, visibility, target_url, text, created_at, updated_at)
      SELECT ?1, ?2, ?3, ?4, ?5, ?6, 'public', ?7, ?8, ?9, ?9
-     WHERE NOT EXISTS (SELECT 1 FROM retired_codes WHERE code = ?1)`,
+     WHERE NOT EXISTS (SELECT 1 FROM retired_codes WHERE code = ?1)
+     RETURNING ${VIEW_COLUMNS}`,
   ).bind(code, custom ? 1 : 0, link.owner, link.dropId, link.scopeId, link.kind, link.target, link.text, link.now);
 }
 
@@ -162,13 +167,13 @@ function isUniqueViolation(err: unknown): boolean {
   return err instanceof Error && /UNIQUE|PRIMARY KEY/i.test(err.message);
 }
 
-async function insertRandom(env: Env, link: NewLink): Promise<string> {
+async function insertRandom(env: Env, link: NewLink): Promise<LinkRow> {
   // 31⁸ codes: a collision with a live or retired one is rare; retry anyway.
   for (let attempt = 0; attempt < 5; attempt++) {
     const code = newRandomCode();
     try {
-      const result = await insertLink(env, code, false, link).run();
-      if (result.meta.changes === 1) return code;
+      const row = await insertLink(env, code, false, link).first<LinkRow>();
+      if (row) return row;
     } catch (err) {
       if (!isUniqueViolation(err)) throw err;
     }
@@ -176,7 +181,7 @@ async function insertRandom(env: Env, link: NewLink): Promise<string> {
   throw new HttpError(500, 'create-failed');
 }
 
-async function insertNamed(env: Env, name: string, link: NewLink): Promise<string> {
+async function insertNamed(env: Env, name: string, link: NewLink): Promise<LinkRow> {
   const retired = await env.DB.prepare('SELECT owner, custom, retired_at FROM retired_codes WHERE code = ?1')
     .bind(name)
     .first<{ owner: string; custom: number; retired_at: number }>();
@@ -198,17 +203,17 @@ async function insertNamed(env: Env, name: string, link: NewLink): Promise<strin
       : []),
     insertLink(env, name, true, link),
   ];
-  let changes: number;
+  let row: LinkRow | undefined;
   try {
-    const results = await env.DB.batch(statements);
-    changes = results.at(-1)?.meta.changes ?? 0;
+    const results = await env.DB.batch<LinkRow>(statements);
+    row = results.at(-1)?.results[0];
   } catch (err) {
     if (isUniqueViolation(err)) throw new HttpError(409, 'name-taken');
     throw err;
   }
   // Someone else's hold appeared between the read and the batch.
-  if (changes !== 1) throw new HttpError(409, 'name-held');
-  return name;
+  if (!row) throw new HttpError(409, 'name-held');
+  return row;
 }
 
 /**
@@ -243,10 +248,7 @@ export async function createLink(request: Request, env: Env, creator: Creator): 
   // Counted before the insert, so failed tries (a taken name) count too.
   if ((await countCreate(env, creator.oid, now)) > CREATES_PER_WINDOW) throw new HttpError(429, 'too-many-links');
   await touchAccount(env, creator);
-  const code = name ? await insertNamed(env, name, link) : await insertRandom(env, link);
-
-  const row = await env.DB.prepare(`${SELECT_VIEW} WHERE code = ?1`).bind(code).first<LinkRow>();
-  if (!row) throw new HttpError(500, 'create-failed');
+  const row = name ? await insertNamed(env, name, link) : await insertRandom(env, link);
   return json(linkView(row), 201);
 }
 
