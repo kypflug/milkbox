@@ -295,8 +295,8 @@ Details:
   `sendInvitation: false`. The Worker stores the returned link and one
   permission id per email. What S3 found:
   - The call answers `200` with one permission per person. Its id is the
-    base64 of `i:0#.f|membership|<email>`, and `grantedToV2.user.id` is
-    the person's Graph id. OneDrive refuses `requireSignIn` and
+    base64, unpadded, of `i:0#.f|membership|<email>`, and
+    `grantedToV2.user.id` is the person's Graph id. OneDrive refuses `requireSignIn` and
     `sendInvitation` both false, but takes this combination, and sends no
     email.
   - The returned `link.webUrl` is the file's ordinary `1drv.ms` address,
@@ -328,7 +328,9 @@ Details:
     is invited, and the sheet says why. The base64 of a few addresses has a
     `/` (`zoë@example.com`, `ab?@example.com`), and Graph can't find a
     permission by such an id: it takes the `/`, encoded as `%2F` or not, for
-    a path step. Permission ids with a `/` are refused everywhere.
+    a path step. Permission ids with a `/` are refused everywhere. (OneDrive
+    may use the URL-safe alphabet, with `_` for `/`, and then the rule isn't
+    needed; that takes an account at such an address to find out.)
   - The link goes to the address the invite came with. Graph promises one
     only for sharing links, so without it the link goes to the file's own
     `webUrl`, which is on `onedrive.live.com` (not yet opened by an invited

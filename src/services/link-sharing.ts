@@ -306,12 +306,15 @@ async function permissionIdsOn(base: string): Promise<Set<string>> {
 
 /**
  * The id OneDrive gives a person's invite (S3): the base64 of their sign-in
- * name. For a few addresses that has a `/` (`zoë@`, or a `?` in the right
- * place), and OneDrive can't find a permission by such an id: it splits the
- * URL there, encoded or not. Nobody is invited who couldn't be uninvited.
+ * name, without its padding. For a few addresses that has a `/` (`zoë@`, or
+ * a `?` in the right place), and OneDrive can't find a permission by such an
+ * id: it splits the URL there, encoded or not. It may write `_` instead,
+ * which would be fine, but no account at such an address was there to try:
+ * until then, nobody is invited who might not be uninvited.
  */
 function inviteId(email: string): string {
-  return btoa(String.fromCharCode(...new TextEncoder().encode(`i:0#.f|membership|${email}`)));
+  const name = new TextEncoder().encode(`i:0#.f|membership|${email}`);
+  return btoa(String.fromCharCode(...name)).replace(/=+$/, '');
 }
 
 /**

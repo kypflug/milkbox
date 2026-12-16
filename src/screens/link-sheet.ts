@@ -445,7 +445,8 @@ export function showLinkSheet(drop: DropMeta, scopeId: string): void {
           <button class="chat-modal-secondary link-row-button" type="button" data-link-action="qr" data-code="${code}"
                   aria-pressed="${qrFor === link.code}">QR</button>
           <button class="chat-modal-secondary link-row-button" type="button" data-link-action="access" data-code="${code}"
-                  data-created="${link.createdAt}" aria-pressed="${editing !== null && sameLink(editing, link)}">Access</button>
+                  data-created="${link.createdAt}" aria-pressed="${editing !== null && sameLink(editing, link)}"
+                  ${creating || saving ? 'disabled' : ''}>Access</button>
           <button class="chat-modal-danger link-row-button" type="button" data-link-action="revoke" data-code="${code}"
                   data-created="${link.createdAt}">Revoke</button>
         </div>
@@ -508,6 +509,29 @@ export function showLinkSheet(drop: DropMeta, scopeId: string): void {
     accessOffline.hidden = online;
     const accessReady = accessPicker.value() !== null || accessPicker.hasTyped();
     saveButton.disabled = saving || !online || !accessReady;
+  }
+
+  /**
+   * While a create or a change is on its way, its form and every link's
+   * Access button wait for it. There's one editor, and the answer closes it,
+   * marks its addresses, or leaves for Microsoft's consent page: it has to be
+   * the one that was sent, with nothing typed since.
+   */
+  function updateBusy(): void {
+    form.inert = creating;
+    accessForm.inert = saving;
+    createButton.textContent = creating ? 'Creating…' : 'Create link';
+    saveButton.textContent = saving ? 'Saving…' : 'Save';
+    for (const button of list.querySelectorAll<HTMLButtonElement>('[data-link-action="access"]')) {
+      button.disabled = creating || saving;
+    }
+    updateCreate();
+    updateSave();
+  }
+
+  /** It failed, and the form is there to try again: focus, which waiting took away, goes back to it. */
+  function refocus(button: HTMLButtonElement): void {
+    if (document.activeElement === document.body && button.offsetParent !== null) button.focus();
   }
 
   function onOffline(): void {
@@ -598,7 +622,7 @@ export function showLinkSheet(drop: DropMeta, scopeId: string): void {
     const access = picker.value();
     if (!access) return;
     creating = true;
-    updateCreate();
+    updateBusy();
     try {
       const name = typedName();
       const base = { dropId: drop.id, scopeId, access, ...(name ? { name } : {}) };
@@ -620,7 +644,8 @@ export function showLinkSheet(drop: DropMeta, scopeId: string): void {
       failed(err, picker);
     } finally {
       creating = false;
-      updateCreate();
+      updateBusy();
+      refocus(createButton);
     }
   });
 
@@ -654,7 +679,7 @@ export function showLinkSheet(drop: DropMeta, scopeId: string): void {
     // (link-changed), not overwritten unseen.
     const link = editing;
     saving = true;
-    updateSave();
+    updateBusy();
     try {
       const changed = await changeLinkAccess(link, drop, access);
       links = withChanged(links, changed);
@@ -672,7 +697,8 @@ export function showLinkSheet(drop: DropMeta, scopeId: string): void {
       }
     } finally {
       saving = false;
-      updateSave();
+      updateBusy();
+      refocus(saveButton);
     }
   });
 

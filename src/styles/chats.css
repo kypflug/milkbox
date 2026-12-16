@@ -587,6 +587,11 @@
   outline: none;
 }
 
+/* Sent, and waiting for the answer (link-sheet.ts, updateBusy). */
+.link-create[inert] {
+  opacity: 0.6;
+}
+
 /* Who can open a link: anyone, or named people as chips. */
 .link-access {
   display: flex;
