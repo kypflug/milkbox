@@ -41,36 +41,36 @@ function notify(): void {
 }
 
 /*
- * How the mirror stays right with several tabs open:
+ * How the mirror stays right with several tabs open. `gen` goes up with
+ * every write, in any tab, and each check of it holds the lock together
+ * with the write that follows, so no other write lands between them.
  *
- * - A create or revoke bumps `rev` only after mb.direct has committed it.
- *   So a refresh that read `rev` after the bump also lists after the commit,
- *   and its list already has the change.
- * - A refresh that read `rev` before the bump either writes first (and the
- *   change is then applied on top of its list) or finds `rev` moved and
- *   lists again. Its check and write hold the lock, so nothing lands between.
- * - A create whose response arrives after any other write (a change, or a
- *   refresh that may already have seen this link revoked on another device)
- *   can't know whether the link is still live, so it re-lists. `gen` counts
- *   every write for that.
+ * - A refresh writes its list only if `gen` hasn't moved since before it
+ *   asked mb.direct. If it has, something wrote meanwhile: a create or
+ *   revoke its list may predate, or another tab's refresh whose list may be
+ *   newer. It lists again, so the mirror never goes back to an older list.
+ * - A create or revoke is applied only after mb.direct has committed it,
+ *   so any refresh that lists afterwards already has it.
+ * - A create whose response arrives after any other write can't know
+ *   whether its link is still live (a revoke from a tab that had already
+ *   listed it, or a refresh that saw it revoked on another device), so it
+ *   re-lists.
  *
- * What's left heals at the next refresh (launch, focus, Settings): a tab
- * closed between mb.direct committing and the mirror being written, and,
- * in browsers without Web Locks, two tabs writing at once.
+ * What's left heals at the next refresh (launch, focus, Settings): a link
+ * revoked on another device while no tab here was refreshing, a tab closed
+ * between mb.direct committing and the mirror being written, and, in
+ * browsers without Web Locks, two tabs writing at once.
  */
 interface Mirror {
   links: ShortLink[];
-  /** Bumped by every create and revoke, in any tab. */
-  rev: number;
-  /** Bumped by every write, refreshes too. */
+  /** Bumped by every write, in any tab. */
   gen: number;
 }
 
 async function readMirror(): Promise<Mirror> {
   const raw = await getSetting<unknown>(LINKS_KEY);
-  if (!raw || typeof raw !== 'object' || !Array.isArray((raw as { links?: unknown }).links)) return { links: [], rev: 0, gen: 0 };
-  const { rev, gen } = raw as { rev?: unknown; gen?: unknown };
-  const count = (value: unknown) => (typeof value === 'number' && Number.isSafeInteger(value) ? value : 0);
+  if (!raw || typeof raw !== 'object' || !Array.isArray((raw as { links?: unknown }).links)) return { links: [], gen: 0 };
+  const gen = (raw as { gen?: unknown }).gen;
   const links: ShortLink[] = [];
   for (const entry of (raw as { links: unknown[] }).links) {
     try {
@@ -79,7 +79,7 @@ async function readMirror(): Promise<Mirror> {
       /* written by another build, or damaged: the next refresh replaces it */
     }
   }
-  return { links, rev: count(rev), gen: count(gen) };
+  return { links, gen: typeof gen === 'number' && Number.isSafeInteger(gen) ? gen : 0 };
 }
 
 /** The mirrored links, newest first; empty when there are none (or Pro was never on). */
@@ -104,7 +104,7 @@ function withMirrorLock<T>(task: () => Promise<T>): Promise<T> {
 }
 
 async function writeMirror(mirror: Mirror): Promise<void> {
-  await putSetting(LINKS_KEY, { links: mirror.links, rev: mirror.rev, gen: mirror.gen, checkedAt: Date.now() });
+  await putSetting(LINKS_KEY, { links: mirror.links, gen: mirror.gen, checkedAt: Date.now() });
   notify();
   postBroadcast({ type: 'links-changed' });
 }
@@ -118,7 +118,7 @@ onBroadcast(event => {
 function changeMirror(change: (links: ShortLink[]) => ShortLink[]): Promise<void> {
   return withMirrorLock(async () => {
     const mirror = await readMirror();
-    await writeMirror({ links: change(mirror.links), rev: mirror.rev + 1, gen: mirror.gen + 1 });
+    await writeMirror({ links: change(mirror.links), gen: mirror.gen + 1 });
   });
 }
 
@@ -181,10 +181,10 @@ export function refreshLinks(): Promise<void> {
         again = false;
         const record = await getProRecord();
         if (!record || record.consentLost) return;
-        // A create or revoke (here or in another tab) that lands while the
-        // list is being read may be missing from it, or still in it: then
-        // the list isn't written, and it's read again.
-        const started = (await readMirror()).rev;
+        // Any write (here or in another tab) while the list is being read
+        // may be newer than it: a create or revoke missing from it, or
+        // another refresh. Then the list isn't written, and it's read again.
+        const started = (await readMirror()).gen;
         let links: ShortLink[];
         try {
           links = await listShortLinks();
@@ -193,9 +193,8 @@ export function refreshLinks(): Promise<void> {
           return;
         }
         const wrote = await withMirrorLock(async () => {
-          const current = await readMirror();
-          if (current.rev !== started) return false;
-          await writeMirror({ links, rev: started, gen: current.gen + 1 });
+          if ((await readMirror()).gen !== started) return false;
+          await writeMirror({ links, gen: started + 1 });
           return true;
         });
         if (!wrote) again = true;
@@ -222,7 +221,6 @@ export async function createLink(input: NewShortLink): Promise<ShortLink> {
     overlapped = mirror.gen !== sent;
     await writeMirror({
       links: [link, ...mirror.links.filter(other => other.code !== link.code)],
-      rev: mirror.rev + 1,
       gen: mirror.gen + 1,
     });
   });
