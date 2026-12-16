@@ -97,8 +97,8 @@ export function showCreateChatSheet(onSubmit: (name: string) => void): void {
  */
 export function showConsentInterstitial(onContinue: () => void, purpose: 'chats' | 'files' = 'chats'): void {
   const why = purpose === 'files'
-    ? `<p class="chat-modal-text">To share a file, Milkbox puts a OneDrive sharing link on it, which
-    needs broader OneDrive permission than your private milkbox uses.</p>`
+    ? `<p class="chat-modal-text">To share a file, Milkbox puts a OneDrive sharing link on it, or invites
+    the people you name, which needs broader OneDrive permission than your private milkbox uses.</p>`
     : `<p class="chat-modal-text">Shared chats live in a folder in the host's OneDrive. To read and
     write there, Milkbox needs broader OneDrive permission than your private milkbox uses.</p>`;
   const modal = openModal(purpose === 'files' ? 'Let Milkbox share files' : 'Let Milkbox open shared folders', `

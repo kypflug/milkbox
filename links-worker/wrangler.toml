@@ -21,6 +21,10 @@ custom_domain = true
 CLIENT_ID = "2746e456-8b09-4d41-94df-564b79d791ed"
 # "Milkbox Links": visitor sign-in for private links (phase 4).
 VISITOR_CLIENT_ID = "55cd9c0a-adfd-41f7-9cdf-bcf8204555f7"
+# Where visitors come back to after signing in (/auth/callback). `npm run
+# dev` passes http://localhost:8787 instead, the other address Milkbox Links
+# accepts.
+SITE_ORIGIN = "https://mb.direct"
 # Origins allowed to call /api/* from a browser.
 ALLOWED_ORIGINS = "https://milkbox.stuntcamp.app http://localhost:5173"
 

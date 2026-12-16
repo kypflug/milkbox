@@ -218,6 +218,12 @@ a.lp-button {
   text-align: right;
 }
 
+/* A private link's page: which account is signed in, with Sign out. */
+.lp-account {
+  margin-top: 18px;
+  overflow-wrap: anywhere;
+}
+
 .lp-button:focus-visible {
   outline: 2px solid var(--accent);
   outline-offset: 2px;

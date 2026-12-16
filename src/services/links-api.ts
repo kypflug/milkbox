@@ -227,6 +227,15 @@ function cursorMovesOn(next: string, before: string | null): boolean {
 
 export type ShortLinkKind = 'url' | 'text' | 'file';
 
+/** People a private link may name, as the service allows. */
+export const MAX_NAMED = 25;
+/** An address as the service takes it (lower-cased first): what a private link can name. */
+export const EMAIL = /^[^\s@<>()[\]\\,;:"]{1,64}@[a-z0-9](?:[a-z0-9-]*[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]*[a-z0-9])?)+$/;
+export const MAX_EMAIL = 254;
+
+/** Who can open a link: anyone with it, or the people it names (by address, lower-cased). */
+export type LinkAccess = { visibility: 'public' } | { visibility: 'private'; emails: string[] };
+
 /** A file link's file, as it was when the link was made. */
 export interface ShortLinkFile {
   name: string;
@@ -243,6 +252,8 @@ export interface ShortLink {
   scopeId: string;
   kind: ShortLinkKind;
   visibility: 'public' | 'private';
+  /** A private link's people, by address; none for a public one. */
+  allowedEmails: string[];
   /** URL links: where it goes. */
   url: string | null;
   /** Text links: the start of the text. */
@@ -283,6 +294,12 @@ export function validateShortLink(value: unknown): ShortLink {
   if (url !== null && !/^https?:\/\//i.test(url)) fail('link');
   const opens = value.opens;
   if (typeof opens !== 'number' || !Number.isInteger(opens) || opens < 0) fail('link');
+  // A service from before private links sends none.
+  const named = value.allowedEmails ?? [];
+  if (!Array.isArray(named) || named.length > MAX_NAMED) fail('link');
+  const allowedEmails = named.map(email =>
+    typeof email === 'string' && email.length <= MAX_EMAIL && EMAIL.test(email) ? email : fail('link'),
+  );
   return {
     code,
     custom: value.custom,
@@ -290,6 +307,7 @@ export function validateShortLink(value: unknown): ShortLink {
     scopeId,
     kind,
     visibility,
+    allowedEmails: visibility === 'private' ? allowedEmails : [],
     url,
     // 200 characters, which can be 400 UTF-16 units.
     excerpt: optionalText(value.excerpt, 400, 'link'),
@@ -346,26 +364,34 @@ export async function listShortLinks(): Promise<LinkList> {
   }
 }
 
-/** One OneDrive permission a new file link uses. */
+/** One OneDrive permission a file link uses. */
 export interface LinkPermission {
   permissionId: string;
-  kind: 'view' | 'embed';
+  /** A public link's view (and an image's embed) link, or a private link's invite for one person. */
+  kind: 'view' | 'embed' | 'invite';
+  /** An invite's person, as the link names them. */
+  email?: string;
   /** Milkbox made it for this link (or had let it go and is using it again), rather than finding the owner's own. */
   created: boolean;
 }
 
-/** What a file link points at: the drop's file, and the OneDrive links made on it. */
-export interface NewLinkFile {
-  name: string;
-  size: number;
-  mime: string;
+/** Where a file link sends visitors, and the OneDrive permissions behind it. */
+export interface LinkFileShare {
   /** A chat file's drive (the host's); null for the user's own. */
   driveId: string | null;
   itemId: string;
+  /** Public: OneDrive's view link. Private: the file's own address, which OneDrive opens only for the people invited. */
   viewUrl: string;
-  /** Images only: the preview. */
+  /** Public images only: the preview. */
   embedUrl: string | null;
   permissions: LinkPermission[];
+}
+
+/** What a file link points at: the drop's file, and the OneDrive permissions made on it. */
+export interface NewLinkFile extends LinkFileShare {
+  name: string;
+  size: number;
+  mime: string;
 }
 
 export type NewShortLink = {
@@ -373,6 +399,7 @@ export type NewShortLink = {
   scopeId: string;
   /** A custom name, or none for a random code. */
   name?: string;
+  access: LinkAccess;
 } & (
   | { kind: 'url'; url: string }
   | { kind: 'text'; text: string }
@@ -383,7 +410,8 @@ export type NewShortLink = {
 export async function createShortLink(input: NewShortLink): Promise<ShortLink> {
   const body: Json = {
     kind: input.kind,
-    visibility: 'public',
+    visibility: input.access.visibility,
+    ...(input.access.visibility === 'private' ? { allowedEmails: input.access.emails } : {}),
     dropId: input.dropId,
     scopeId: input.scopeId,
     ...(input.name ? { name: input.name } : {}),
@@ -413,7 +441,8 @@ export interface ReleasedPermission {
  */
 export const ITEM_ID = /^(?!\.{1,2}$)[A-Za-z0-9!._-]{1,200}$/;
 export const DRIVE_ID = /^(?!\.{1,2}$)[A-Za-z0-9!._-]{1,200}$/;
-export const PERMISSION_ID = /^(?!\.{1,2}$)[A-Za-z0-9._=+-]{1,200}$/;
+/** View and embed permission ids are GUIDs; an invite's is the base64 of the person's sign-in name, so longer. */
+export const PERMISSION_ID = /^(?!\.{1,2}$)[A-Za-z0-9._=+-]{1,400}$/;
 
 /** Checked like remote input; a list from a later service with something this app can't use fails whole. */
 export function validateRelease(entry: unknown): ReleasedPermission | null {
@@ -484,6 +513,32 @@ export async function deleteShortLink(link: Pick<ShortLink, 'code' | 'createdAt'
   if (!Number.isSafeInteger(link.createdAt) || link.createdAt < 0) throw new LinksShapeError('Not a link time');
   const value = await linksFetch(`/api/links/${link.code}?created=${link.createdAt}&release=1`, { method: 'DELETE' });
   return validateReleases(value, 'revoke');
+}
+
+/**
+ * Change who can open a link → the link as it is now, and the account's
+ * releases. `updatedAt` pins what this device last saw: changed since (on
+ * another device), it's `409 link-changed`. A file link sends every
+ * permission it's to use from now on, under a new attempt id (for a report
+ * to cancel, as with a create); its old ones join the releases unless
+ * another link uses them, for the caller to remove.
+ */
+export async function changeShortLinkAccess(
+  link: Pick<ShortLink, 'code' | 'createdAt' | 'updatedAt'>,
+  access: LinkAccess,
+  file?: { share: LinkFileShare; attemptId: string },
+): Promise<{ link: ShortLink; release: ReleasedPermission[] }> {
+  if (!LINK_CODE.test(link.code)) throw new LinksShapeError('Not a link code');
+  if (!Number.isSafeInteger(link.createdAt) || link.createdAt < 0) throw new LinksShapeError('Not a link time');
+  const body: Json = {
+    visibility: access.visibility,
+    ...(access.visibility === 'private' ? { allowedEmails: access.emails } : {}),
+    updatedAt: link.updatedAt,
+    ...(file ? { file: { ...file.share }, attemptId: file.attemptId } : {}),
+  };
+  const value = await linksFetch(`/api/links/${link.code}?created=${link.createdAt}`, { method: 'PATCH', body });
+  if (!isRecord(value)) fail('access change');
+  return { link: validateShortLink(value.link), release: validateReleases(value, 'access change') };
 }
 
 export type NameUnavailable = 'malformed' | 'reserved' | 'taken' | 'held';
