@@ -32,16 +32,31 @@ database_name = "milkbox-links"
 database_id = "09d3d2af-a6d1-465d-ade0-a91644806a9b"
 migrations_dir = "migrations"
 
-# Per-IP limit on code redemption. The binding counts in memory and stores
-# nothing, so no IP is kept.
-# Daily housekeeping: prunes expired redeem counters (src/index.ts).
+# The landing pages' stylesheet, script and icon, under /_/ (a path no code
+# or name can take). The Worker runs first, so they get its HTTPS redirect
+# and headers like everything else.
+[assets]
+directory = "./public"
+binding = "ASSETS"
+run_worker_first = true
+
+# Daily housekeeping: prunes expired redeem and create counters, and frees
+# custom names past their 30-day hold (src/index.ts).
 [triggers]
 crons = ["17 4 * * *"]
 
+# Rate limits count in memory and store nothing, so no IP or id is kept.
+# Per IP, on code redemption:
 [[ratelimits]]
 name = "REDEEM_IP_LIMITER"
 namespace_id = "1001"
 simple = { limit = 10, period = 60 }
+
+# Per account, on custom-name checks (the link sheet checks as you type):
+[[ratelimits]]
+name = "NAMES_LIMITER"
+namespace_id = "1002"
+simple = { limit = 60, period = 60 }
 
 # No Workers Logs, no Logpush: the Worker logs nothing personal, and keeps
 # no request logs at all.

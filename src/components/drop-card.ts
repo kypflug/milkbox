@@ -12,6 +12,10 @@ export interface DropCardPresentation {
   canEdit: boolean;
   /** Own drop — or the viewer hosts the chat (soft-enforced moderation). */
   canDelete: boolean;
+  /** Pro, own URL or text drop, not pending: offer a short link. */
+  canLink: boolean;
+  /** The drop has a live short link (Pro only). */
+  linked: boolean;
 }
 
 /** Linkify bare URLs inside already-escaped text. */
@@ -24,14 +28,15 @@ function linkify(escaped: string): string {
   );
 }
 
-function metaLine(record: DropRecord, attributionLabel: string): string {
+function metaLine(record: DropRecord, presentation: DropCardPresentation): string {
   const { meta, state } = record;
   const time = formatTime(meta.createdAt);
-  const label = escapeHtml(attributionLabel);
+  const label = escapeHtml(presentation.attributionLabel);
   const edited = meta.editedAt ? ' · EDITED' : '';
+  const linked = presentation.linked ? ' · <span title="Has a short link">LINKED</span>' : '';
   const status =
     state === 'sending' ? ' · SENDING' : state === 'failed' ? ' · FAILED' : '';
-  return `<div class="drop-meta">${time} · ${label}${edited}${status}</div>`;
+  return `<div class="drop-meta">${time} · ${label}${edited}${linked}${status}</div>`;
 }
 
 function actionsRow(record: DropRecord, presentation: DropCardPresentation): string {
@@ -49,6 +54,9 @@ function actionsRow(record: DropRecord, presentation: DropCardPresentation): str
   }
   if (meta.kind === 'file' || meta.kind === 'image') {
     buttons.push(`<button class="drop-action" data-action="download" title="Download">${iconDownload()}</button>`);
+  }
+  if (presentation.canLink) {
+    buttons.push(`<button class="drop-action" data-action="short-link" title="Short link">${iconLink()}</button>`);
   }
   if (presentation.canEdit && meta.kind === 'text' && !state) {
     buttons.push(`<button class="drop-action" data-action="edit" title="Edit">${iconEdit()}</button>`);
@@ -135,7 +143,7 @@ export function renderDropCard(
   return `
     <article class="drop-card drop-card--${meta.kind} drop-card--${presentation.side}${stateClass}" data-drop-id="${escapeAttr(meta.id)}"${tokenAttr}>
       ${bodyFor(record)}
-      ${metaLine(record, presentation.attributionLabel)}
+      ${metaLine(record, presentation)}
       ${actionsRow(record, presentation)}
     </article>
   `;

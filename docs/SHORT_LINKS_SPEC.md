@@ -1,8 +1,9 @@
 # Spec: short links (Milkbox Pro)
 
-Status: draft, not implemented. Decisions taken 2026-12-14. All five spikes
-ran on 2026-12-14 and 2026-12-15, and their results are folded in below
-(summary in "Spikes").
+Status: in progress. Decisions taken 2026-12-14. All five spikes ran on
+2026-12-14 and 2026-12-15, and their results are folded in below (summary in
+"Spikes"). Phase 1 (upgrade codes) shipped on 2026-12-15; phase 2 (public URL
+and text links) is built (see "Implementation phases").
 
 ## Summary
 
@@ -415,11 +416,11 @@ Milkbox API: JSON, CORS allowing only `https://milkbox.stuntcamp.app` and
 | --- | --- |
 | `GET /api/me` | `{ pro, source: 'allowlist'\|'code'\|'admin'\|null, admin, code?: { last4, redeemedAt }, proEndedAt? }`. Read-only: checking from another device never re-creates an erased account. The account row is written on a successful redeem or a mint (and, from phase 2, a link). |
 | `POST /api/redeem` `{ code }` | Bind the code to the caller → the same body as `/api/me`. Errors: `invalid-code` (400 malformed, 404 unknown or revoked), `code-used` (409), `code-expired` (410), `already-pro` (409, code not spent), `rate-limited` (429). |
-| `GET /api/links` | The caller's links (all fields except `od_*`). |
-| `GET /api/names/:name` | `{ available, reason? }` for a custom name: taken, reserved, held, or malformed. Pro only, rate-limited. |
-| `POST /api/links` | Create. Body: `kind, visibility, dropId, scopeId, name?, url \| text \| file{…, targetUrl, embedUrl?, itemId, permissions}, allowedEmails?, expiresAt?` → `{ code, shortUrl }`. Pro only. A taken `name` is a `409`. |
+| `GET /api/links[?before=<cursor>]` | The caller's links, newest first, 500 a page → `{ links, next }`; the cursor is `<createdAt>.<code>`. Every field except `od_*`, with the text cut to a 200-character `excerpt` (the client has the drop). Pro or not, so a frozen link can still be seen and revoked. |
+| `GET /api/names/:name` | `{ available, reason? }` for a custom name: taken, reserved, held, or malformed. Pro only, 60 a minute per account. |
+| `POST /api/links` | Create. Body: `kind, visibility, dropId, scopeId, name?, url \| text \| file{…, targetUrl, embedUrl?, itemId, permissions}, allowedEmails?, expiresAt?` → `201` with the link as `GET /api/links` describes it. The client builds the address from the code and its own idea of the service's origin, so local development links point at `wrangler dev`. Pro only. A taken `name` is a `409` (`name-taken`, or `name-held` within someone else's 30 days). Kinds and visibilities a phase hasn't reached are `400 unsupported`. |
 | `PATCH /api/links/:code` | Update text/url/caption, visibility, emails, expiry. Owner + pro, not frozen. |
-| `DELETE /api/links/:code` | Delete. Owner, always allowed. Returns `{ release: [{ itemId, permissionId }] }`: the OneDrive permissions that no other live link of the owner uses and that weren't adopted, for the client to delete. |
+| `DELETE /api/links/:code[?created=<createdAt>]` | Delete. Owner, always allowed. Returns `{ release: [{ itemId, permissionId }] }`: the OneDrive permissions that no other live link of the owner uses and that weren't adopted, for the client to delete. `created` pins the link: an owner can revoke a custom name and make it again, and a revoke aimed at the old link leaves the new one alone (the old one counts as already revoked). |
 | `DELETE /api/me` | Erase the caller: every link (retired, not reissued), the account row. A redeemed code stays bound, so erasing data doesn't end pro. Phase 1 has only the account row to erase. |
 | `POST /api/admin/codes` | Mint `{ label?, expiresAt? }` → `{ id, code, label, expiresAt }` (plaintext only here). `expiresAt` defaults to 30 days, `null` means never, at most a year. |
 | `GET /api/admin/codes[?before=<id>]` | Newest first, 100 a page, with status and redeemer name → `{ codes, next }`; `next` is the cursor for the page after, or null. Settings › Admin shows "Show older codes" while there's one. |
@@ -462,8 +463,10 @@ capped at 200 per account per day.
     `release` list, and no others (see "Shared permissions").
   - **Change named people:** invite added emails, delete removed emails'
     permissions, `PATCH` the list.
-  - A local `links` IDB store (keyed by code, indexed by drop id) mirrors
-    `GET /api/links` so cards can show their badge offline.
+  - A mirror of `GET /api/links` in IndexedDB settings (`milkbox:links`,
+    wiped with the rest on sign-out) lets cards show their badge offline. It
+    refreshes whenever the Pro record does: launch, focus and opening
+    Settings.
 - `src/services/link-outbox.ts` (new), modelled on `registry-outbox.ts`:
   durable follow-ups that must not be lost to a reload or a dropped
   connection, such as "delete links for drop X" after a drop delete,
@@ -481,7 +484,8 @@ capped at 200 per account per day.
 
 - **Drop card:** a "Link" action on drops you wrote, and a small link badge
   on drops with a live link. Both are for pro users only; non-pro users see
-  nothing of the feature on cards.
+  nothing of the feature on cards. Every drop in the private feed is yours,
+  whichever device sent it; in a chat, only those this account sent.
 - **Link sheet** (`src/screens/link-sheet.ts`): "Anyone with the link" /
   "Only people I name" (email chips), an optional custom name (checked
   against `/api/names` as you type, with the guessability note when public),
@@ -592,6 +596,16 @@ for phase 1; `SECURITY.md`'s `mb.direct` (`abuse@` waits for phase 2,
 when there's content to report); and the `auth.ts` comment, now three
 tiers. Each of those is rewritten again by the phase that changes what
 it says.
+
+**Done in phase 2:** `README.md:15–18` now says link contents are stored,
+and a second Pro bullet describes links; the About line says what a link
+keeps and that it outlives its drop and the folder until revoked; README ›
+Colours and the review rules list `landing.css`; and the review rules add
+the landing-page rule (escape the owner's text, never show who made a
+link, keep the CSP to the Worker's own files). `abuse@mb.direct` is a
+Cloudflare Email Routing rule, turned on 2026-12-15; it's on the home page,
+in every page's footer and in `SECURITY.md`. `security.txt` keeps GitHub's
+private reporting as its only contact, since it's for vulnerabilities.
 
 ## Public repository
 
@@ -707,7 +721,13 @@ Tokens were decoded in the page, and only their claims were recorded.
    Shippable on its own: codes work, nothing to link yet.
 2. **URL and text links, public.** Create/list/revoke, resolve, custom
    names and `retired_codes`, text landing page, link sheet, card action and
-   badge, Your links, open counts.
+   badge, Your links, open counts. Built: until phase 5, a link keeps the
+   copy it was made with until it's revoked, and there's no admin takedown.
+   Settings › Pro's "Delete all my links" revokes them all and erases the
+   account. The Worker serves the landing page's stylesheet, script, font
+   and favicon from `links-worker/public/_/` (Workers static assets, behind
+   the Worker so its headers apply); the font and favicon are copies of the
+   app's.
 3. **File links, public.** OneDrive `createLink` (+ embed), file landing
    page, compensation on failure.
 4. **Private links.** Visitor sign-in, allowed-email gate, OneDrive invites,
@@ -802,6 +822,4 @@ Two personal accounts A (pro) and B, plus a logged-out browser:
 ## Open questions
 
 No product questions are open; every decision is in the table at the top.
-The spikes are done, phase 1 is built, and its Worker is live at
-`mb.direct`. What's left before the client ships: the GitHub `links-worker`
-environment with its narrow token, and then moving the stuntcamp pin.
+The spikes are done, and phase 1 is live.

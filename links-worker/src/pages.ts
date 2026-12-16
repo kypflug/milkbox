@@ -1,0 +1,147 @@
+/**
+ * The pages visitors see at mb.direct. They show nothing about who made a
+ * link: no name, no email. Styles and the one script are the Worker's own
+ * files under /_/ (public/_/), so the CSP allows nothing else.
+ */
+
+export function escapeHtml(value: string): string {
+  return value
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;')
+    .replace(/'/g, '&#39;');
+}
+
+/** Milkbox's bottle, as in the app (src/components/icons.ts). */
+const BOTTLE = `<svg viewBox="0 0 24 24" width="1em" height="1em" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M9 3h6M9.5 3v3l-2 3.5V19a2 2 0 0 0 2 2h5a2 2 0 0 0 2-2V9.5l-2-3.5V3"/><path d="M7.5 13h9"/></svg>`;
+
+const MILKBOX_URL = 'https://milkbox.stuntcamp.app';
+/** A Cloudflare Email Routing alias; where it forwards is never in this repo. */
+const ABUSE_EMAIL = 'abuse@mb.direct';
+
+interface Shell {
+  title: string;
+  body: string;
+  /** Open Graph description, for link previews. */
+  description?: string;
+  /** Load the page script (Copy). */
+  script?: boolean;
+}
+
+function shell({ title, body, description, script }: Shell): string {
+  const t = escapeHtml(title);
+  const og = description
+    ? `
+<meta property="og:title" content="${t}">
+<meta property="og:description" content="${escapeHtml(description)}">
+<meta property="og:site_name" content="Milkbox">
+<meta name="twitter:card" content="summary">`
+    : '';
+  return `<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="color-scheme" content="light dark">
+<meta name="robots" content="noindex">
+<title>${t}</title>${og}
+<link rel="icon" href="/_/favicon.svg" type="image/svg+xml">
+<link rel="stylesheet" href="/_/landing.css">${script ? '\n<script src="/_/landing.js" defer></script>' : ''}
+<body>
+<main class="lp-sheet">
+<header class="lp-head"><span class="lp-mark">${BOTTLE}</span><span class="lp-brand">Milkbox</span></header>
+${body}
+</main>
+<footer class="lp-foot">Shared with <a href="${MILKBOX_URL}">Milkbox</a> · <a href="/">mb.direct</a> · <a href="mailto:${ABUSE_EMAIL}">Report abuse</a></footer>
+</body>
+</html>
+`;
+}
+
+function message(title: string, lines: string[]): string {
+  return shell({
+    title: `${title} · mb.direct`,
+    body: `<h1 class="lp-title">${escapeHtml(title)}</h1>\n${lines.map(line => `<p class="lp-message">${line}</p>`).join('\n')}`,
+  });
+}
+
+export const HOME_PAGE = message('mb.direct', [
+  `This is where <a href="${MILKBOX_URL}">Milkbox</a> short links live.`,
+  `If a link here is being used for phishing, malware or spam, email <a href="mailto:${ABUSE_EMAIL}">${ABUSE_EMAIL}</a> with the link.`,
+]);
+
+export const NOT_FOUND_PAGE = message('Nothing here', ['There’s no link at this address. Check it and try again.']);
+export const GONE_PAGE = message('This link no longer exists', ['Whoever shared it has taken it down.']);
+export const EXPIRED_PAGE = message('This link has expired', ['Ask whoever shared it for a new one.']);
+export const DISABLED_PAGE = message('This link has been disabled', ['It broke mb.direct’s rules, so it no longer opens.']);
+
+/** Text that can't be in a bare URL: space, quotes and angle brackets, which usually wrap one. */
+const BARE_URL = /https?:\/\/[^\s<>"']+/g;
+const CLOSERS = new Map([
+  [')', '('],
+  [']', '['],
+  ['}', '{'],
+]);
+const OPENERS = new Set(CLOSERS.values());
+const SENTENCE_END = '.,!?:;';
+
+/**
+ * Trailing punctuation is the sentence's, not the URL's: "see
+ * https://example.com." doesn't take the full stop along. A closing bracket
+ * stays when it closes one the URL opened, as in
+ * https://en.wikipedia.org/wiki/Function_(mathematics).
+ */
+function trimUrl(match: string): string {
+  // One count up front, kept as the end moves left: linear, however many
+  // brackets a text piles on the end.
+  const counts = new Map<string, number>();
+  for (const char of match) {
+    if (CLOSERS.has(char) || OPENERS.has(char)) counts.set(char, (counts.get(char) ?? 0) + 1);
+  }
+  let end = match.length;
+  while (end > 0) {
+    const last = match.charAt(end - 1);
+    const opener = CLOSERS.get(last);
+    if (opener !== undefined) {
+      const closed = counts.get(last) ?? 0;
+      if (closed <= (counts.get(opener) ?? 0)) break;
+      counts.set(last, closed - 1);
+    } else if (!SENTENCE_END.includes(last)) {
+      break;
+    }
+    end--;
+  }
+  return match.slice(0, end);
+}
+
+/** The text, escaped, with its bare URLs as links. Every piece is escaped, the links' addresses too. */
+function linkify(text: string): string {
+  let out = '';
+  let from = 0;
+  for (const match of text.matchAll(BARE_URL)) {
+    const url = trimUrl(match[0]);
+    if (!url.replace(/^https?:\/\//, '')) continue;
+    const at = match.index ?? 0;
+    out += `${escapeHtml(text.slice(from, at))}<a href="${escapeHtml(url)}" rel="noopener nofollow ugc">${escapeHtml(url)}</a>`;
+    from = at + url.length;
+  }
+  return out + escapeHtml(text.slice(from));
+}
+
+function clip(value: string, max: number): string {
+  return value.length > max ? `${value.slice(0, max - 1).trimEnd()}…` : value;
+}
+
+/** A public text link: the text, whitespace kept, URLs linked, and Copy. */
+export function textPage(text: string): string {
+  const firstLine = text.split('\n').map(line => line.trim()).find(Boolean) ?? '';
+  const title = clip(firstLine, 80) || 'A note shared with Milkbox';
+  const description = clip(text.replace(/\s+/g, ' ').trim(), 200);
+  return shell({
+    title,
+    description,
+    script: true,
+    body: `<div class="lp-text" id="lp-text">${linkify(text)}</div>
+<div class="lp-actions"><button class="lp-button" type="button" data-copy="lp-text" hidden>Copy</button></div>`,
+  });
+}

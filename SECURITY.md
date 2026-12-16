@@ -19,4 +19,11 @@ investigate and deploy a fix before publishing details.
 Do not include access tokens, upgrade codes, OneDrive content, account
 details, or other personal data in a report.
 
+## Reporting a misused short link
+
+If an `mb.direct` short link leads to phishing, malware, spam or anything
+else that breaks the law or harms people, email <abuse@mb.direct> with the
+link. You don't need a GitHub account for this. Use GitHub's private
+reporting above for vulnerabilities in Milkbox or `mb.direct` themselves.
+
 [report]: https://github.com/kypflug/milkbox/security/advisories/new

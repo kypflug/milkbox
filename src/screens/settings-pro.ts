@@ -1,14 +1,24 @@
 /**
  * Settings › Pro (everyone) and Settings › Admin (admins only).
  *
- * Drawing Pro reads only the local record (services/pro.ts): it makes no
- * request and asks for no consent. Only Redeem and "Turn it on" do, and only
- * an account that has turned Pro on refreshes from mb.direct when Settings
- * opens. Everything mb.direct returns is escaped before it's drawn.
+ * Drawing Pro reads only the local records (services/pro.ts, and the link
+ * mirror in services/links.ts): it makes no request and asks for no consent.
+ * Only Redeem and "Turn it on" do, and only an account that has turned Pro
+ * on refreshes from mb.direct when Settings opens. Everything mb.direct
+ * returns is escaped before it's drawn.
  */
 
 import { showToast } from '../components/toast';
-import { listCodes, mintCode, revokeCode, type MintedCode, type UpgradeCode } from '../services/links-api';
+import {
+  listCodes,
+  mintCode,
+  revokeCode,
+  shortUrlLabel,
+  type MintedCode,
+  type ShortLink,
+  type UpgradeCode,
+} from '../services/links-api';
+import { canMakeLinks, deleteAllLinks, getLinks, onLinksChange, revokeLink } from '../services/links';
 import {
   deleteProData,
   describeProError,
@@ -19,6 +29,7 @@ import {
   type ProRecord,
 } from '../services/pro';
 import { escapeAttr, escapeHtml } from '../utils/storage';
+import { describeLinkError, linkActivity, revokePrompt } from './link-sheet';
 
 export const PRO_SECTIONS_HTML = `
         <section class="settings-section" data-pro-section>
@@ -34,8 +45,10 @@ export const PRO_SECTIONS_HTML = `
 export const PRO_ABOUT_HTML = `
           <p class="settings-hint" data-pro-about hidden>
             Pro is the exception: Milkbox’s link service at <span class="settings-mono">mb.direct</span>
-            keeps your account id and name. Delete them in Settings › Pro; the id stays only on
-            the upgrade code you redeemed, because that’s what makes you Pro.
+            keeps your account id and name and, for each short link, the address it goes to or the
+            text it shows. Links keep working, even if you delete their drops or this folder, until you
+            revoke them or delete them all in Settings › Pro. The id stays only on the upgrade code you
+            redeemed, because that’s what makes you Pro.
           </p>`;
 
 const EXPIRY_CHOICES: Array<{ days: number | null; label: string }> = [
@@ -79,7 +92,58 @@ function redeemFormHtml(firstTime: boolean): string {
     }`;
 }
 
-function proBodyHtml(record: ProRecord | null): string {
+function linkWhat(link: ShortLink): string {
+  if (link.kind === 'url' && link.url) {
+    try {
+      return `Link to ${new URL(link.url).hostname.replace(/^www\./, '')}`;
+    } catch {
+      return 'Link';
+    }
+  }
+  if (link.kind === 'text') {
+    const words = (link.excerpt ?? '').replace(/\s+/g, ' ').trim();
+    return words ? `Text: “${words.length > 48 ? `${words.slice(0, 47).trimEnd()}…` : words}”` : 'Text';
+  }
+  return 'File';
+}
+
+function linkRowHtml(link: ShortLink): string {
+  const visibility = link.visibility === 'public' ? 'Public' : 'Private';
+  return `
+    <li class="settings-code-row" data-link-code="${escapeAttr(link.code)}">
+      <div class="settings-code-main">
+        <span class="settings-code-label settings-mono">${escapeHtml(shortUrlLabel(link.code))}</span>
+        <span class="settings-code-status">${escapeHtml(`${linkWhat(link)} · ${visibility}`)}</span>
+        <span class="settings-code-status">${escapeHtml(linkActivity(link))}</span>
+      </div>
+      <button class="settings-button settings-button-danger settings-button-small" type="button"
+              data-link-revoke="${escapeAttr(link.code)}" data-link-created="${link.createdAt}"${link.custom ? ' data-link-custom' : ''}>Revoke</button>
+    </li>`;
+}
+
+/** Your links, and the button that erases what mb.direct keeps. */
+function linksHtml(record: ProRecord, links: ShortLink[]): string {
+  if (!links.length) {
+    return `
+      ${
+        canMakeLinks(record)
+          ? '<p class="settings-hint">To make a short link, use the link button on one of your link or text drops.</p>'
+          : ''
+      }
+      <div class="settings-actions">
+        <button class="settings-button settings-button-danger" type="button" data-pro-action="delete">Delete my data at mb.direct</button>
+      </div>`;
+  }
+  return `
+    <h4 class="settings-sublabel">Your links</h4>
+    <ul class="settings-code-list" data-pro-links>${links.map(linkRowHtml).join('')}</ul>
+    <p class="settings-hint settings-fine">Open counts are approximate: link previews in chat apps are left out where they’re recognised.</p>
+    <div class="settings-actions">
+      <button class="settings-button settings-button-danger" type="button" data-pro-action="delete-links">Delete all my links</button>
+    </div>`;
+}
+
+function proBodyHtml(record: ProRecord | null, links: ShortLink[]): string {
   if (!record) {
     return `
       <p class="settings-hint">
@@ -99,18 +163,15 @@ function proBodyHtml(record: ProRecord | null): string {
   if (!record.status.pro) {
     return `
       <p class="settings-pro-status">${escapeHtml(statusLine(record))}</p>
-      <p class="settings-hint">Enter an upgrade code to turn Pro on.</p>
+      <p class="settings-hint">Enter an upgrade code to turn Pro on.${
+        links.length ? ' Your links keep working, and you can still revoke them.' : ''
+      }</p>
       ${redeemFormHtml(false)}
-      <div class="settings-actions">
-        <button class="settings-button settings-button-danger" type="button" data-pro-action="delete">Delete my data at mb.direct</button>
-      </div>`;
+      ${linksHtml(record, links)}`;
   }
   return `
     <p class="settings-pro-status">${escapeHtml(statusLine(record))}</p>
-    <p class="settings-hint">Short links for your drops arrive in a later update.</p>
-    <div class="settings-actions">
-      <button class="settings-button settings-button-danger" type="button" data-pro-action="delete">Delete my data at mb.direct</button>
-    </div>`;
+    ${linksHtml(record, links)}`;
 }
 
 function codeStatusText(code: UpgradeCode): string {
@@ -221,24 +282,46 @@ export function mountProSettings(panel: HTMLElement): ProSettingsApi {
   }
 
   /** Redraw the Pro section, keeping a code being typed and its focus. */
-  function drawProBody(record: ProRecord | null): void {
+  function drawProBody(record: ProRecord | null, links: ShortLink[]): void {
     const before = proBody.querySelector<HTMLInputElement>('input[name="code"]');
     const typed = before?.value ?? '';
     const focused = before !== null && document.activeElement === before;
-    proBody.innerHTML = proBodyHtml(record);
+    proBody.innerHTML = proBodyHtml(record, links);
     const after = proBody.querySelector<HTMLInputElement>('input[name="code"]');
     if (after && typed) after.value = typed;
     if (after && focused) after.focus();
   }
 
   async function paint(): Promise<void> {
-    const record = await getProRecord();
+    const [record, links] = await Promise.all([getProRecord(), getLinks()]);
     // Only what's drawn: a refresh that changes nothing but checkedAt
     // mustn't redraw (and so reset) the section.
-    const key = JSON.stringify(record ? { status: record.status, consentLost: Boolean(record.consentLost) } : null);
+    const key = JSON.stringify(
+      record
+        ? {
+            status: record.status,
+            consentLost: Boolean(record.consentLost),
+            // Everything a row draws or its Revoke button carries: a custom
+            // name remade elsewhere differs only in createdAt.
+            links: links.map(link => [
+              link.code,
+              link.createdAt,
+              link.custom,
+              link.kind,
+              link.visibility,
+              link.url,
+              link.excerpt,
+              link.opens,
+              link.lastOpenedAt,
+              link.disabledAt,
+              link.expiresAt,
+            ]),
+          }
+        : null,
+    );
     if (key !== drawnKey && !busy) {
       drawnKey = key;
-      drawProBody(record);
+      drawProBody(record, links);
     }
     if (about) about.hidden = !record;
     const admin = Boolean(record?.status.admin && !record.consentLost);
@@ -376,6 +459,38 @@ export function mountProSettings(panel: HTMLElement): ProSettingsApi {
       });
       return;
     }
+    if (action === 'delete-links') {
+      const count = proBody.querySelectorAll('[data-link-revoke]').length;
+      const what = count === 1 ? 'your link' : `all ${count} of your links`;
+      if (!confirm(`Delete ${what} and what mb.direct keeps for this account? They stop working at once. A code you redeemed stays yours, so Pro stays on.`)) return;
+      void run(button, async () => {
+        try {
+          await deleteAllLinks();
+        } catch (err) {
+          showToast(describeLinkError(err), 'error');
+          return;
+        }
+        showToast('Deleted your links and data at mb.direct');
+      });
+      return;
+    }
+
+    const linkCode = button.dataset.linkRevoke;
+    if (linkCode) {
+      // The row's own link, by name and when it was made: a custom name can be made again.
+      const link = { code: linkCode, createdAt: Number(button.dataset.linkCreated) };
+      if (!confirm(revokePrompt({ code: linkCode, custom: button.dataset.linkCustom !== undefined }))) return;
+      void run(button, async () => {
+        try {
+          await revokeLink(link);
+        } catch (err) {
+          showToast(describeLinkError(err), 'error');
+          return;
+        }
+        showToast('Link revoked');
+      });
+      return;
+    }
 
     const expiry = button.dataset.expiry;
     if (expiry) {
@@ -433,6 +548,7 @@ export function mountProSettings(panel: HTMLElement): ProSettingsApi {
   };
 
   const unsubscribe = onProChange(() => void paint());
+  const unsubscribeLinks = onLinksChange(() => void paint());
   panel.addEventListener('submit', onSubmit);
   panel.addEventListener('click', onClick);
 
@@ -451,6 +567,7 @@ export function mountProSettings(panel: HTMLElement): ProSettingsApi {
     },
     teardown() {
       unsubscribe();
+      unsubscribeLinks();
       panel.removeEventListener('submit', onSubmit);
       panel.removeEventListener('click', onClick);
     },

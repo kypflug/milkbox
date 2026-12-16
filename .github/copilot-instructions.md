@@ -22,7 +22,9 @@
   In the Worker, treat every request as hostile: every `/api/*` call checks
   the links-tier token (signature, `iss`, `tid`, `aud`, `exp`, `scp`);
   secrets live in `wrangler secret`, never in `[vars]` or git; and nothing
-  personal is logged (no tokens, emails, codes, account ids or IPs).
+  personal is logged (no tokens, emails, codes, account ids or IPs). Pages
+  at `mb.direct` show text a link's owner wrote: escape all of it, never
+  show who made a link, and keep their CSP to the Worker's own files.
 - Treat everything parsed from OneDrive as untrusted input: shared-chat JSON
   is written by other members' clients. New remote-parsed shapes go through
   `src/services/validate-drop.ts`-style validators, and every HTML attribute
@@ -49,8 +51,9 @@
   `theme-color` meta and pre-CSS theme stamp in `index.html`, the manifest
   `theme_color`/`background_color` in `vite.config.ts`, the always-dark
   lightbox scrim in `feed.css`, the inlined tokens in `art/`, the icon
-  background in `scripts/generate-images.ts`, and `accent` in stuntcamp's
-  registry entry. Recompute the WCAG 4.5:1 ratios recorded in `global.css`
+  background in `scripts/generate-images.ts`, the `mb.direct` pages'
+  `links-worker/public/_/landing.css`, and `accent` in stuntcamp's registry
+  entry. Recompute the WCAG 4.5:1 ratios recorded in `global.css`
   instead of carrying the old numbers over.
 - Regenerate brand assets in the same release as a visual change:
   `npm run img:generate` for icons, and re-render `public/og.png` plus the

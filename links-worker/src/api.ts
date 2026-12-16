@@ -1,11 +1,13 @@
 /**
- * The Milkbox API (phase 1): entitlement, redeem, erase, and code admin.
- * Every route here has already passed CORS and creator-token validation.
+ * The Milkbox API: entitlement, redeem, erase, and code admin (short links
+ * are in links.ts). Every route here has already passed CORS and
+ * creator-token validation.
  */
 
 import { canonicalCode, displayCode, hashCode, newCodeBody, ulid } from './codes';
 import { HttpError, json, noContent, readJsonObject } from './http';
 import type { Creator } from './jwt';
+import { eraseLinksStatements } from './links';
 import { entitlement, isAdmin, touchAccount } from './pro';
 
 const DAY_MS = 86_400_000;
@@ -18,22 +20,26 @@ const CODE_ID = /^[0-9A-HJKMNP-TV-Z]{26}$/;
 
 /**
  * GET /api/me — what this account is. Read-only: an account row is written
- * only when there's something to keep (a redeemed or minted code, and from
- * phase 2 a link), so a device that merely checks never re-creates data the
- * owner deleted.
+ * only when there's something to keep (a redeemed or minted code, or a
+ * link), so a device that merely checks never re-creates data the owner
+ * deleted.
  */
 export async function getMe(env: Env, creator: Creator): Promise<Response> {
   return json(await entitlement(env, creator.oid));
 }
 
 /**
- * DELETE /api/me — erase the account row. A redeemed code stays bound to the
- * account id, so erasing data doesn't end Pro. (Phase 2: links go too.) A
- * redeem-attempt counter outlives this until its 10-minute window ends, so
- * erasing can't reset the limit; the daily cron prunes it after that.
+ * DELETE /api/me — erase the account: every link (its code retired, never
+ * reissued) and the account row, in one transaction. A redeemed code stays
+ * bound to the account id, so erasing data doesn't end Pro. The redeem and
+ * create counters outlive this until their windows end, so erasing can't
+ * reset a limit; the daily cron prunes them after that.
  */
 export async function deleteMe(env: Env, creator: Creator): Promise<Response> {
-  await env.DB.prepare('DELETE FROM accounts WHERE oid = ?1').bind(creator.oid).run();
+  await env.DB.batch([
+    ...eraseLinksStatements(env, creator.oid, Date.now()),
+    env.DB.prepare('DELETE FROM accounts WHERE oid = ?1').bind(creator.oid),
+  ]);
   return noContent();
 }
 
