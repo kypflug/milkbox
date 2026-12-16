@@ -32,11 +32,12 @@ interface Resolved {
   text: string | null;
   expires_at: number | null;
   disabled_at: number | null;
+  created_at: number;
 }
 
 export async function resolve(request: Request, env: Env, ctx: ExecutionContext, code: string): Promise<Response> {
   const row = await env.DB.prepare(
-    'SELECT kind, visibility, target_url, text, expires_at, disabled_at FROM links WHERE code = ?1',
+    'SELECT kind, visibility, target_url, text, expires_at, disabled_at, created_at FROM links WHERE code = ?1',
   )
     .bind(code)
     .first<Resolved>();
@@ -56,9 +57,15 @@ export async function resolve(request: Request, env: Env, ctx: ExecutionContext,
   else return page(NOT_FOUND_PAGE, 404);
 
   if (isVisit(request)) {
+    // The count is for the link this visit saw: a custom name revoked and
+    // made again meanwhile is a new link (created_at). Visits can be counted
+    // out of order, so last_opened_at only ever moves forward.
     ctx.waitUntil(
-      env.DB.prepare('UPDATE links SET opens = opens + 1, last_opened_at = ?2 WHERE code = ?1')
-        .bind(code, now)
+      env.DB.prepare(
+        `UPDATE links SET opens = opens + 1, last_opened_at = MAX(COALESCE(last_opened_at, 0), ?2)
+         WHERE code = ?1 AND created_at = ?3`,
+      )
+        .bind(code, now, row.created_at)
         .run()
         .then(
           () => undefined,
