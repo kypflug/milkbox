@@ -602,9 +602,10 @@ and a second Pro bullet describes links; the About line says what a link
 keeps and that it outlives its drop and the folder until revoked; README ›
 Colours and the review rules list `landing.css`; and the review rules add
 the landing-page rule (escape the owner's text, never show who made a
-link, keep the CSP to the Worker's own files). Still waiting:
-`abuse@mb.direct`, on the home page, in `security.txt` and in
-`SECURITY.md`, which needs Cloudflare Email Routing turned on first.
+link, keep the CSP to the Worker's own files). `abuse@mb.direct` is a
+Cloudflare Email Routing rule, turned on 2026-12-15; it's on the home page,
+in every page's footer and in `SECURITY.md`. `security.txt` keeps GitHub's
+private reporting as its only contact, since it's for vulnerabilities.
 
 ## Public repository
 
@@ -821,6 +822,4 @@ Two personal accounts A (pro) and B, plus a logged-out browser:
 ## Open questions
 
 No product questions are open; every decision is in the table at the top.
-The spikes are done, and phase 1 is live. Before phase 2 reaches people
-other than the admin, `abuse@mb.direct` needs Cloudflare Email Routing (see
-"Abuse").
+The spikes are done, and phase 1 is live.

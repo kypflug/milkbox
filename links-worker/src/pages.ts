@@ -17,6 +17,8 @@ export function escapeHtml(value: string): string {
 const BOTTLE = `<svg viewBox="0 0 24 24" width="1em" height="1em" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M9 3h6M9.5 3v3l-2 3.5V19a2 2 0 0 0 2 2h5a2 2 0 0 0 2-2V9.5l-2-3.5V3"/><path d="M7.5 13h9"/></svg>`;
 
 const MILKBOX_URL = 'https://milkbox.stuntcamp.app';
+/** A Cloudflare Email Routing alias; where it forwards is never in this repo. */
+const ABUSE_EMAIL = 'abuse@mb.direct';
 
 interface Shell {
   title: string;
@@ -50,7 +52,7 @@ function shell({ title, body, description, script }: Shell): string {
 <header class="lp-head"><span class="lp-mark">${BOTTLE}</span><span class="lp-brand">Milkbox</span></header>
 ${body}
 </main>
-<footer class="lp-foot">Shared with <a href="${MILKBOX_URL}">Milkbox</a> · <a href="/">mb.direct</a></footer>
+<footer class="lp-foot">Shared with <a href="${MILKBOX_URL}">Milkbox</a> · <a href="/">mb.direct</a> · <a href="mailto:${ABUSE_EMAIL}">Report abuse</a></footer>
 </body>
 </html>
 `;
@@ -65,6 +67,7 @@ function message(title: string, lines: string[]): string {
 
 export const HOME_PAGE = message('mb.direct', [
   `This is where <a href="${MILKBOX_URL}">Milkbox</a> short links live.`,
+  `If a link here is being used for phishing, malware or spam, email <a href="mailto:${ABUSE_EMAIL}">${ABUSE_EMAIL}</a> with the link.`,
 ]);
 
 export const NOT_FOUND_PAGE = message('Nothing here', ['There’s no link at this address. Check it and try again.']);
