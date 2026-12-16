@@ -161,16 +161,21 @@ function nameProblemText(check: NameCheck): string {
   }
 }
 
-/** What a new link does, said before it's made. */
+/**
+ * What a new link does, said before it's made. A private file link limits
+ * the link, not the file: other sharing the file has stays, and a revoke
+ * removes only what Milkbox added and no other link uses. Both are said.
+ */
 function createIntro(drop: DropMeta, named: boolean): string {
   if (drop.kind === 'file' || drop.kind === 'image') {
     const kept = drop.text?.trim() ? 'the file’s name and caption as they are' : 'the file’s name as it is';
     return named
-      ? `Only the people you name can open this file, once they sign in with a Microsoft account for their address.
-        OneDrive checks too: each of them gets access to the file itself (OneDrive doesn’t email them). The link’s
-        page keeps ${kept} now. Revoking the link also removes their access.`
+      ? `Only the people you name can open this link. Milkbox shares the file with them in OneDrive, which doesn’t
+        email them. Anyone it’s already shared with keeps their access. The link’s page keeps ${kept} now.
+        Revoking the link removes the access Milkbox added, unless another of your links uses it.`
       : `Anyone with the link can open this file in OneDrive and download it. The link’s page keeps
-        ${kept} now. Revoking the link also removes its OneDrive sharing link.`;
+        ${kept} now. Revoking the link removes the OneDrive sharing link Milkbox added, unless another of your
+        links uses it.`;
   }
   const who = named
     ? 'Only the people you name can open it, once they sign in with a Microsoft account for their address.'
@@ -352,7 +357,8 @@ export function showLinkSheet(drop: DropMeta, scopeId: string): void {
     </div>
     <form class="link-create" data-link-access-form novalidate hidden>
       ${accessPickerHtml('edit')}
-      <p class="chat-modal-hint" data-access-file hidden>OneDrive access to the file changes with it.</p>
+      <p class="chat-modal-hint" data-access-file hidden>The OneDrive sharing Milkbox added for this link changes to match.
+        Sharing you set up in OneDrive, or that your other links use, stays.</p>
       <p class="chat-modal-hint" data-access-offline hidden>Changing a link needs a connection.</p>
       <div class="chat-modal-actions">
         <button class="chat-modal-secondary" type="button" data-action="cancel-access">Cancel</button>

@@ -325,6 +325,11 @@ Details:
     only for sharing links, so without it the link goes to the file's own
     `webUrl`, which is on `onedrive.live.com` (not yet opened by an invited
     person).
+  - **It limits the link, not the file.** Sharing the file already has (set
+    up in OneDrive, through another link, or with a chat's members) is never
+    touched, and a revoke or a change removes only permissions Milkbox made
+    that no other live link uses. The sheet and the README say both, and
+    never promise that only the named people can reach the file.
   - **Only where the file is in the owner's OneDrive:** the private feed, or
     a chat they host. Graph shows a guest only the permissions that apply to
     them, so a guest's app could take the host's own invite for one it made
