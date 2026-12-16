@@ -29,7 +29,7 @@ admin mints in Settings, shares however they like, and can revoke.
 | Question | Decision |
 | --- | --- |
 | Is there a server? | Yes: one Cloudflare Worker + D1 database, Milkbox's first. |
-| What may it hold? | Pointers (code → URL or OneDrive sharing link), text-drop bodies and captions, file name/size/type, owner id, named emails, open counts. **Never file bytes, never a Graph token.** |
+| What may it hold? | Pointers (code → URL or OneDrive sharing link), text-drop bodies and captions, file name/size/type, the OneDrive ids of a file link's file and sharing links (kept after a revoke until the client has deleted them), owner id, named emails, open counts. **Never file bytes, never a Graph token.** |
 | What "private" means | Named people. The Worker checks the visitor's Microsoft sign-in against the list; for files, OneDrive also enforces it with a per-person invite. |
 | Pro gating | Allowlist plus one-account upgrade codes, revocable. No billing. |
 | Code admin | An Admin section in Settings, shown only to admin accounts. |
@@ -267,12 +267,16 @@ Details:
   one embed link per file:
   - Revoking, deleting or expiring a short link removes a OneDrive
     permission only when no other live short link of the owner uses it.
-    The Worker sees all of the owner's rows, so `DELETE /api/links/:code`
-    returns the permissions that just became unused (`release`), and the
-    client deletes exactly those.
-  - A `200` for a permission no other live link records means the owner
-    made that "anyone" link in OneDrive themselves. It's stored as
-    `adopted` and never deleted by Milkbox.
+    The Worker keeps a row per permission (`od_permissions`). In the same
+    transaction as the revoke, it marks the ones no other live link lists
+    as released. They stay on the account's list of releases until the
+    owner's client has deleted them from OneDrive and confirmed it, so a
+    lost answer, a reload or a failed delete loses nothing.
+  - A `200` for a permission no row knows means the owner made that
+    "anyone" link in OneDrive themselves. It's stored as `adopted` and
+    never deleted by Milkbox. Any report that Milkbox made it (a `201`)
+    clears that, whichever link is recorded first, so two links made at
+    once to the same file agree.
   - OneDrive's `expirationDateTime` is never set, since it would change the
     expiry of every link to the file, and of the owner's own.
   - Private links share in the same way: an invite's permission id is fixed
@@ -385,7 +389,7 @@ CREATE TABLE links (
   text            TEXT,             -- text body, or file caption (≤ 65 536, as drops)
   file_name       TEXT, file_size INTEGER, file_mime TEXT,
   od_item_id      TEXT,             -- file: driveItem id
-  od_permissions  TEXT,             -- file: JSON [{permissionId, kind: 'view'|'embed'|'invite', email?, adopted?}]
+  od_permissions  TEXT,             -- file: JSON [{permissionId, kind: 'view'|'embed'|'invite', email?}]
   allowed_emails  TEXT,             -- private: JSON [email], lower-cased
   expires_at      INTEGER,
   created_at      INTEGER NOT NULL,
@@ -404,13 +408,22 @@ CREATE TABLE retired_codes (
   code            TEXT PRIMARY KEY,
   owner           TEXT NOT NULL,
   custom          INTEGER NOT NULL,
-  retired_at      INTEGER NOT NULL,
-  -- From phase 3 (migration 0003): a retired file link's OneDrive half, so a
-  -- retried revoke can work out `release` again. Cleared once the hold ends
-  -- (30 days), and at once by an erase.
-  scope_id        TEXT,
-  od_item_id      TEXT,
-  od_permissions  TEXT
+  retired_at      INTEGER NOT NULL
+);
+
+-- From phase 3 (migration 0003): one row per OneDrive permission an
+-- account's file links use, or used and the client hasn't deleted yet
+-- ("Shared permissions"). Erasing the account hands every row to the
+-- client and deletes them.
+CREATE TABLE od_permissions (
+  owner           TEXT NOT NULL,
+  item_id         TEXT NOT NULL,
+  permission_id   TEXT NOT NULL,
+  scope_id        TEXT NOT NULL,
+  drive_id        TEXT,             -- a chat file's drive (the host's); null for the owner's own
+  adopted         INTEGER NOT NULL, -- made by the owner in OneDrive: never deleted by Milkbox
+  released_at     INTEGER,          -- no live link uses it: on the list of releases
+  PRIMARY KEY (owner, item_id, permission_id)
 );
 ```
 
@@ -428,12 +441,15 @@ Milkbox API: JSON, CORS allowing only `https://milkbox.stuntcamp.app` and
 | --- | --- |
 | `GET /api/me` | `{ pro, source: 'allowlist'\|'code'\|'admin'\|null, admin, code?: { last4, redeemedAt }, proEndedAt? }`. Read-only: checking from another device never re-creates an erased account. The account row is written on a successful redeem or a mint (and, from phase 2, a link). |
 | `POST /api/redeem` `{ code }` | Bind the code to the caller → the same body as `/api/me`. Errors: `invalid-code` (400 malformed, 404 unknown or revoked), `code-used` (409), `code-expired` (410), `already-pro` (409, code not spent), `rate-limited` (429). |
-| `GET /api/links[?before=<cursor>]` | The caller's links, newest first, 500 a page → `{ links, next }`; the cursor is `<createdAt>.<code>`. Every field except `od_*`, with the text cut to a 200-character `excerpt` (the client has the drop). Pro or not, so a frozen link can still be seen and revoked. |
+| `GET /api/links[?before=<cursor>]` | The caller's links, newest first, 500 a page → `{ links, next }`; the cursor is `<createdAt>.<code>`. Every field except `od_*`, with the text cut to a 200-character `excerpt` (the client has the drop). The first page also has `pendingReleases`, how many permissions are on the list of releases. Pro or not, so a frozen link can still be seen and revoked. |
 | `GET /api/names/:name` | `{ available, reason? }` for a custom name: taken, reserved, held, or malformed. Pro only, 60 a minute per account. |
-| `POST /api/links` | Create. Body: `kind, visibility, dropId, scopeId, name?, url \| text \| file{ name, size, mime, itemId, viewUrl, embedUrl?, permissions: [{ permissionId, kind, created }] }, allowedEmails?, expiresAt?`, with a file's caption as `text` → `201` with the link as `GET /api/links` describes it. The client builds the address from the code and its own idea of the service's origin, so local development links point at `wrangler dev`. Pro only. A taken `name` is a `409` (`name-taken`, or `name-held` within someone else's 30 days). Kinds and visibilities a phase hasn't reached are `400 unsupported`. |
+| `POST /api/links` | Create. Body: `kind, visibility, dropId, scopeId, name?, url \| text \| file{ name, size, mime, driveId?, itemId, viewUrl, embedUrl?, permissions: [{ permissionId, kind, created }] }, allowedEmails?, expiresAt?`, with a file's caption as `text` → `201` with the link as `GET /api/links` describes it. The client builds the address from the code and its own idea of the service's origin, so local development links point at `wrangler dev`. Pro only. A taken `name` is a `409` (`name-taken`, or `name-held` within someone else's 30 days). Kinds and visibilities a phase hasn't reached are `400 unsupported`. |
 | `PATCH /api/links/:code` | Update text/url/caption, visibility, emails, expiry. Owner + pro, not frozen. |
-| `DELETE /api/links/:code[?created=<createdAt>]&release=1` | Delete. Owner, always allowed. Returns `{ release: [{ scopeId, itemId, permissionId }] }`: the OneDrive permissions that no other live link of the owner uses and that weren't adopted, for the client to delete. A retry after a lost answer gets the list again, worked out from the retired code. Without `release=1` (a client from before phase 3, which would drop the list), a file link answers `409 update-app` and stays. `created` pins the link: an owner can revoke a custom name and make it again, and a revoke aimed at the old link leaves the new one alone (the old one counts as already revoked). |
-| `DELETE /api/me?release=1` | Erase the caller: every link (retired, not reissued), the account row. A redeemed code stays bound, so erasing data doesn't end pro. Returns `{ release }` as a revoke does, for every file link it erased. Without `release=1`, an account with a file link gets `409 update-app` and nothing is erased. |
+| `DELETE /api/links/:code[?created=<createdAt>]&release=1` | Delete. Owner, always allowed. Returns `{ release: [{ scopeId, driveId, itemId, permissionId }] }`: the account's list of releases, with this link's permissions on it unless another live link of the owner uses them or they were adopted, for the client to delete. A retry gets the list again. Without `release=1` (a client from before phase 3, which would drop the list), a file link answers `409 update-app` and stays. `created` pins the link: an owner can revoke a custom name and make it again, and a revoke aimed at the old link leaves the new one alone (the old one counts as already revoked). |
+| `GET /api/releases` | `{ release }`: the account's list of releases. |
+| `POST /api/releases/done` `{ release: [{ itemId, permissionId }] }` | The client deleted these from OneDrive (or found them gone): off the list. One a new link has taken back meanwhile stays. |
+| `POST /api/releases` `{ scopeId, driveId?, itemId, permissionIds }` | The client made these for a create that failed or went unanswered. They're Milkbox's (never adopted), and those no live link lists join the list → `{ release }`. |
+| `DELETE /api/me?release=1` | Erase the caller: every link (retired, not reissued), every `od_permissions` row, the account row. A redeemed code stays bound, so erasing data doesn't end pro. Returns `{ release }`: every permission Milkbox made that the account's links use or used and the client hasn't deleted. Without `release=1`, an account with any gets `409 update-app` and nothing is erased; the check is in the erase's transaction. |
 | `POST /api/admin/codes` | Mint `{ label?, expiresAt? }` → `{ id, code, label, expiresAt }` (plaintext only here). `expiresAt` defaults to 30 days, `null` means never, at most a year. |
 | `GET /api/admin/codes[?before=<id>]` | Newest first, 100 a page, with status and redeemer name → `{ codes, next }`; `next` is the cursor for the page after, or null. Settings › Admin shows "Show older codes" while there's one. |
 | `POST /api/admin/codes/:id/revoke` | Revoke `{ disableLinks? }`; freezes the redeemer's links, or disables them all. |
@@ -467,12 +483,14 @@ capped at 200 per account per day.
   ever.**
 - `src/services/links.ts` (new): create/update/revoke orchestration.
   - **File create:** Graph `createLink`/`invite` first, then `POST
-    /api/links`. If the Worker call fails, delete the OneDrive permissions
-    this attempt created (the `201`s, never a `200`), so no orphaned
-    sharing is left behind.
+    /api/links`. If the Worker call fails, report the OneDrive permissions
+    this attempt created (the `201`s, never a `200`) at `POST
+    /api/releases`, which releases those no recorded link uses, so no
+    orphaned sharing is left behind.
   - **Revoke:** `DELETE /api/links/:code`, then Graph `DELETE
     /items/{id}/permissions/{pid}` for each permission in the response's
-    `release` list, and no others (see "Shared permissions").
+    `release` list, and no others (see "Shared permissions"), then `POST
+    /api/releases/done` for those that went.
   - **Change named people:** invite added emails, delete removed emails'
     permissions, `PATCH` the list.
   - A mirror of `GET /api/links` in IndexedDB settings (`milkbox:links`,
@@ -752,34 +770,46 @@ Tokens were decoded in the page, and only their claims were recorded.
      first, with the share tier; the first time, the link sheet hands over
      to the consent interstitial's file variant, and the sheet opens again
      when Microsoft sends the user back (a `link` pending action). It sends
-     each permission with `created` (OneDrive answered `201`), and the
-     Worker stores a `200` that no live link of the owner records as
-     `adopted`.
-   - Compensation: if mb.direct refuses the create (a `4xx`), the
-     permissions this attempt created are deleted at once. With no answer
-     (network, `5xx`) the link may exist, so they go on a durable list
-     (`milkbox:link-releases`) marked with the drop, and are deleted only
-     once a fresh `GET /api/links` shows no link to that drop. Revoke and
-     erase put what they couldn't delete (offline, say) on the same list;
-     it's retried after every refresh. A new link to the file takes its
-     permissions back off the list.
-   - "Delete all my links" revokes each file link before the erase, so a
-     lost answer can be retried.
+     each permission with `created` (OneDrive answered `201`, or the device
+     had let it go and is using it again), and the Worker stores a `200`
+     that no row knows as `adopted`. A chat file's link also keeps the
+     chat's drive id, so its permissions can be deleted after leaving.
+   - The client makes, revokes and deletes permissions under one Web Lock
+     (`milkbox:link-sharing`), so in one browser a delete never lands
+     between OneDrive handing out a permission and mb.direct recording the
+     link that uses it.
+   - Compensation: before the create goes out, the permissions it made are
+     written to a durable list on the device (`milkbox:link-releases`), so
+     a closed tab doesn't lose them. If the create fails, refused or
+     unanswered, they're reported (`POST /api/releases`). The Worker
+     releases those that no link it has uses, in one transaction, so a
+     link that was recorded after all keeps them. A report that can't be
+     sent stays on the device's list and is retried after every refresh.
+   - Revoke: the client deletes what the answer lists and confirms it.
+     Whatever it couldn't delete stays on the Worker's list, and a refresh
+     that sees `pendingReleases` reads the list again and retries.
+   - "Delete all my links" revokes each file link, and the erase first
+     clears the list of releases, so the erase normally hands nothing over.
+     What it does hand over goes on the device's list before any delete.
    - The landing page shows the name, type, size and caption, and "Open in
      OneDrive". Images get the inline preview, loaded straight from
      OneDrive; PDFs get none until Verification 20.
    - Tested locally end to end on the private feed. File links in chats go
      through the chat's drive and aren't tested yet.
-   - Known race: if one device revokes a file's last link while another
-     makes a new link to the same file, the new link can get the permission
-     the first device is deleting (OneDrive answers `200`). It's stored as
-     adopted and the new link's OneDrive URL stops working; revoking it and
-     making it again fixes it.
-   - Sign-out empties the device's store, the release list with it. Opening
-     Settings retries the list, so only a removal that fails while Settings
-     is open and is followed by sign-out is lost: that "anyone" link stays
-     on the file (OneDrive's Manage access shows it) after its short link
-     is gone.
+   - Known gaps:
+     - Two devices don't share the lock. If one is deleting a released
+       permission while the other makes a new link to the same file, the
+       new link can get that permission (OneDrive answers `200`) just before
+       it goes, and its OneDrive URL stops working. Revoking it and making
+       it again fixes it.
+     - Sign-out empties the device's store. Only what's on the device's
+       list is lost with it: a create's report that couldn't be sent, or
+       what an erase handed over that couldn't be deleted yet. That
+       "anyone" link stays on the file (OneDrive's Manage access shows it).
+       The Worker's list of releases survives sign-out.
+     - A guest who left a chat may no longer be able to reach its files. A
+       permission they can't delete stays on the list, and is retried,
+       until the host deletes the chat or the permission.
 4. **Private links.** Visitor sign-in, allowed-email gate, OneDrive invites,
    Change access.
 5. **Lifecycle.** Edit and delete propagation through `link-outbox`,

@@ -60,8 +60,10 @@ built as an installable PWA. Live at [milkbox.stuntcamp.app](https://milkbox.stu
   puts OneDrive's own "anyone with the link" sharing link on it from your
   browser; the file stays in your OneDrive. For all this, `mb.direct` keeps
   your Microsoft account id and display name and, for each link, the
-  address, text or file details it shows, the OneDrive link it opens, and
-  how often it was opened. It keeps nothing about who opens a link, and it
+  address, text or file details it shows, the OneDrive link it opens (with
+  the OneDrive ids of the file and its sharing link, kept after a revoke
+  until your browser has removed that sharing link), and how often it was
+  opened. It keeps nothing about who opens a link, and it
   never receives your files or a OneDrive token. A link holds a copy of its
   drop as it was when you made it, so editing or deleting the drop doesn't
   change it (though a deleted file can't be opened): revoke it from the drop

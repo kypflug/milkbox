@@ -7,7 +7,7 @@
 import { canonicalCode, displayCode, hashCode, newCodeBody, ulid } from './codes';
 import { HttpError, json, noContent, readJsonObject } from './http';
 import type { Creator } from './jwt';
-import { ERASED_LINKS, eraseLinksStatements, eraseNeedsNewerApp, erasedReleases } from './links';
+import { ERASE_ALLOWED, ERASE_BLOCKED, ERASE_RELEASES, eraseLinksStatements, erasedReleases, removesReleases } from './links';
 import { entitlement, isAdmin, touchAccount } from './pro';
 
 const DAY_MS = 86_400_000;
@@ -30,22 +30,26 @@ export async function getMe(env: Env, creator: Creator): Promise<Response> {
 
 /**
  * DELETE /api/me[?release=1] — erase the account: every link (its code
- * retired, never reissued) and the account row, in one transaction →
- * `{ release }`, the OneDrive permissions its file links used, for the
- * client to remove (see DELETE /api/links/:code). The client revokes its
- * file links one by one first, which survives a lost response; this catches
- * any made meanwhile. A redeemed code stays bound to the account id, so
- * erasing data doesn't end Pro. The redeem and create counters outlive this
- * until their windows end, so erasing can't reset a limit; the daily cron
- * prunes them after that.
+ * retired, never reissued), its OneDrive permissions and the account row, in
+ * one transaction → `{ release }`, every OneDrive permission Milkbox made
+ * that its links use or used and the app hasn't removed yet, for the client
+ * to remove (see DELETE /api/links/:code). The client clears the list of
+ * releases first, so this is normally only what was made meanwhile. Without
+ * `release=1` (an app from before file links) it's refused while there are
+ * any. A redeemed code stays bound to the account id, so erasing data
+ * doesn't end Pro. The redeem and create counters outlive this until their
+ * windows end, so erasing can't reset a limit; the daily cron prunes them
+ * after that.
  */
 export async function deleteMe(request: Request, env: Env, creator: Creator): Promise<Response> {
-  if (await eraseNeedsNewerApp(env, creator.oid, request)) throw new HttpError(409, 'update-app');
-  const results = await env.DB.batch<{ scope_id: string; od_item_id: string | null; od_permissions: string | null }>([
-    ...eraseLinksStatements(env, creator.oid, Date.now()),
-    env.DB.prepare('DELETE FROM accounts WHERE oid = ?1').bind(creator.oid),
+  const release = removesReleases(request);
+  const results = await env.DB.batch([
+    ...eraseLinksStatements(env, creator.oid, Date.now(), release),
+    env.DB.prepare(`DELETE FROM accounts WHERE oid = ?1 AND ${ERASE_ALLOWED}`).bind(creator.oid, release ? 1 : 0),
   ]);
-  return json({ release: erasedReleases(results[ERASED_LINKS]?.results ?? []) });
+  const blocked = (results[ERASE_BLOCKED]?.results[0] as { blocked?: number } | undefined)?.blocked;
+  if (blocked) throw new HttpError(409, 'update-app');
+  return json({ release: erasedReleases(results[ERASE_RELEASES]?.results ?? []) });
 }
 
 /** Counters past their window are just account ids at rest. The daily cron

@@ -163,8 +163,9 @@ export async function redeemCode(code: string): Promise<ProStatus> {
 }
 
 /**
- * Erase what mb.direct keeps for this account → the OneDrive permissions its
- * file links used, for the caller to remove. `release=1` says this client
+ * Erase what mb.direct keeps for this account → every OneDrive permission
+ * Milkbox made that its links use or used and that isn't removed yet, for
+ * the caller to remove: mb.direct forgets them. `release=1` says this client
  * removes them: mb.direct refuses an app that wouldn't.
  */
 export async function deleteMyData(): Promise<ReleasedPermission[]> {
@@ -315,9 +316,16 @@ function validateLinkFile(value: unknown): ShortLinkFile {
   };
 }
 
+export interface LinkList {
+  links: ShortLink[];
+  /** How many OneDrive permissions wait on this app to remove them (GET /api/releases). */
+  pendingReleases: number;
+}
+
 /** Every link the account has, newest first, fetched a page at a time. */
-export async function listShortLinks(): Promise<ShortLink[]> {
+export async function listShortLinks(): Promise<LinkList> {
   const links: ShortLink[] = [];
+  let pendingReleases = 0;
   let before: string | null = null;
   // No page limit: an account has no cap on how many links it keeps. Each
   // cursor must be older than the last, and a page must hold links, so a
@@ -326,8 +334,13 @@ export async function listShortLinks(): Promise<ShortLink[]> {
     const value = await linksFetch(`/api/links${before ? `?before=${encodeURIComponent(before)}` : ''}`);
     if (!isRecord(value) || !Array.isArray(value.links)) fail('link list');
     links.push(...value.links.map(validateShortLink));
+    if (before === null) {
+      const pending = value.pendingReleases ?? 0;
+      if (typeof pending !== 'number' || !Number.isSafeInteger(pending) || pending < 0) fail('link list');
+      pendingReleases = pending;
+    }
     const next = value.next;
-    if (next === null || next === undefined) return links;
+    if (next === null || next === undefined) return { links, pendingReleases };
     if (typeof next !== 'string' || value.links.length === 0 || !cursorMovesOn(next, before)) fail('link list');
     before = next;
   }
@@ -346,6 +359,8 @@ export interface NewLinkFile {
   name: string;
   size: number;
   mime: string;
+  /** A chat file's drive (the host's); null for the user's own. */
+  driveId: string | null;
   itemId: string;
   viewUrl: string;
   /** Images only: the preview. */
@@ -383,33 +398,70 @@ export async function createShortLink(input: NewShortLink): Promise<ShortLink> {
 
 /** A OneDrive permission no live link uses any more, for the client to remove (file links). */
 export interface ReleasedPermission {
-  /** Where the file is: the private feed, or a chat (in its host's drive). */
+  /** Where the file is: the private feed, or a chat. */
   scopeId: string;
+  /** A chat file's drive (the host's); null for the user's own. */
+  driveId: string | null;
   itemId: string;
   permissionId: string;
 }
 
 /** As the service checks them: nothing that could steer a Graph URL. */
-const ITEM_ID = /^[A-Za-z0-9!._-]{1,200}$/;
-const PERMISSION_ID = /^[A-Za-z0-9._=+-]{1,200}$/;
+export const ITEM_ID = /^[A-Za-z0-9!._-]{1,200}$/;
+export const DRIVE_ID = /^[A-Za-z0-9!._-]{1,200}$/;
+export const PERMISSION_ID = /^[A-Za-z0-9._=+-]{1,200}$/;
+
+/** Checked like remote input; a list from a later service with something this app can't use fails whole. */
+export function validateRelease(entry: unknown): ReleasedPermission | null {
+  if (!isRecord(entry)) return null;
+  const { scopeId, itemId, permissionId } = entry;
+  const driveId = entry.driveId ?? null;
+  if (typeof scopeId !== 'string' || !SCOPE_ID.test(scopeId)) return null;
+  if (driveId !== null && (typeof driveId !== 'string' || !DRIVE_ID.test(driveId))) return null;
+  if ((scopeId === 'private') !== (driveId === null)) return null;
+  if (typeof itemId !== 'string' || !ITEM_ID.test(itemId)) return null;
+  if (typeof permissionId !== 'string' || !PERMISSION_ID.test(permissionId)) return null;
+  return { scopeId, driveId, itemId, permissionId };
+}
 
 function validateReleases(value: unknown, what: string): ReleasedPermission[] {
   if (!isRecord(value) || !Array.isArray(value.release)) fail(what);
-  return value.release.map(entry => {
-    if (!isRecord(entry)) fail(what);
-    const { scopeId, itemId, permissionId } = entry;
-    if (typeof scopeId !== 'string' || !SCOPE_ID.test(scopeId)) fail(what);
-    if (typeof itemId !== 'string' || !ITEM_ID.test(itemId)) fail(what);
-    if (typeof permissionId !== 'string' || !PERMISSION_ID.test(permissionId)) fail(what);
-    return { scopeId, itemId, permissionId };
-  });
+  return value.release.map(entry => validateRelease(entry) ?? fail(what));
+}
+
+/** The account's releases: OneDrive permissions no live link uses, until this app confirms they're gone. */
+export async function fetchReleases(): Promise<ReleasedPermission[]> {
+  return validateReleases(await linksFetch('/api/releases'), 'releases');
+}
+
+/** These are gone from OneDrive: off the account's list. */
+export async function confirmReleases(done: ReleasedPermission[]): Promise<void> {
+  for (let i = 0; i < done.length; i += 100) {
+    const release = done.slice(i, i + 100).map(({ itemId, permissionId }) => ({ itemId, permissionId }));
+    await linksFetch('/api/releases/done', { method: 'POST', body: { release } });
+  }
 }
 
 /**
- * Revoke one link → the OneDrive permissions it leaves unused, for the
- * caller to remove (`release=1` says it will). `createdAt` pins the link: a
- * custom name revoked and made again is a different link, which this leaves
- * alone.
+ * Tell mb.direct about permissions this app made for a link it may not have
+ * recorded (refused, or the answer was lost) → the account's releases, with
+ * them on it unless a live link uses them.
+ */
+export async function reportPermissions(
+  scopeId: string,
+  driveId: string | null,
+  itemId: string,
+  permissionIds: string[],
+): Promise<ReleasedPermission[]> {
+  const value = await linksFetch('/api/releases', { method: 'POST', body: { scopeId, driveId, itemId, permissionIds } });
+  return validateReleases(value, 'releases');
+}
+
+/**
+ * Revoke one link → the account's releases, with its OneDrive permissions on
+ * it unless another link uses them, for the caller to remove (`release=1`
+ * says it will). `createdAt` pins the link: a custom name revoked and made
+ * again is a different link, which this leaves alone.
  */
 export async function deleteShortLink(link: Pick<ShortLink, 'code' | 'createdAt'>): Promise<ReleasedPermission[]> {
   if (!LINK_CODE.test(link.code)) throw new LinksShapeError('Not a link code');

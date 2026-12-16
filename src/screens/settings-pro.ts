@@ -46,10 +46,11 @@ export const PRO_ABOUT_HTML = `
           <p class="settings-hint" data-pro-about hidden>
             Pro is the exception: Milkbox’s link service at <span class="settings-mono">mb.direct</span>
             keeps your account id and name and, for each short link, the address it goes to, the text it
-            shows, or a file’s name, size and caption and the OneDrive sharing link it opens (the file
-            itself stays in your OneDrive). Links keep working, even if you delete their drops or this
-            folder, until you revoke them or delete them all in Settings › Pro; only a file link’s file
-            can’t be opened once its drop is deleted. The id stays only on the upgrade code you redeemed,
+            shows, or a file’s name, size and caption and the OneDrive sharing link it opens, with its
+            OneDrive ids until that sharing link is removed (the file itself stays in your OneDrive).
+            Links keep working, even if you delete their drops or this folder, until you revoke them or
+            delete them all in Settings › Pro; only a file link’s file can’t be opened once its drop is
+            deleted. The id stays only on the upgrade code you redeemed,
             because that’s what makes you Pro.
           </p>`;
 

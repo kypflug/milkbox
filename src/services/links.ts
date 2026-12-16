@@ -11,7 +11,8 @@
  * holds a copy of its drop as it was made; editing or deleting the drop
  * doesn't change it yet. A file link also needs OneDrive sharing links on
  * the file (link-sharing.ts): made before the link, and removed when no
- * link uses them any more.
+ * link uses them any more. Making, revoking and erasing go through there,
+ * under its lock.
  */
 
 import { onBroadcast, postBroadcast } from './broadcast';
@@ -20,13 +21,12 @@ import {
   createShortLink,
   deleteMyData,
   deleteShortLink,
-  LinksHttpError,
   listShortLinks,
   validateShortLink,
   type NewShortLink,
   type ShortLink,
 } from './links-api';
-import { FileGoneError, flushReleases, releasePermissions, shareFile } from './link-sharing';
+import { createWithSharedFile, eraseWithReleases, FileGoneError, flushReleases, revokeWithReleases } from './link-sharing';
 import type { DropMeta } from '../types';
 import { getProRecord, onProChange, refreshPro, type ProRecord } from './pro';
 
@@ -192,8 +192,9 @@ export function refreshLinks(): Promise<void> {
         // another refresh. Then the list isn't written, and it's read again.
         const started = (await readMirror()).gen;
         let links: ShortLink[];
+        let pendingReleases: number;
         try {
-          links = await listShortLinks();
+          ({ links, pendingReleases } = await listShortLinks());
         } catch (err) {
           console.debug('[Links] Refresh failed:', err instanceof Error ? err.message : err);
           return;
@@ -204,9 +205,8 @@ export function refreshLinks(): Promise<void> {
           return true;
         });
         if (!wrote) again = true;
-        // With a list just read, OneDrive permissions still waiting to be
-        // removed can be (see link-sharing.ts).
-        else void flushReleases(links);
+        // OneDrive sharing links waiting to be removed (see link-sharing.ts).
+        else void flushReleases(pendingReleases);
       } while (again);
     } finally {
       refreshing = null;
@@ -245,15 +245,14 @@ export async function createLink(input: NewShortLink): Promise<ShortLink> {
  * A file or image drop's link: OneDrive's sharing links on the file first
  * (the share tier: ConsentRequiredError until it's granted), then the link.
  * If mb.direct doesn't make it, what this attempt made on OneDrive is
- * removed again, never what was there already.
+ * removed again unless a link uses it, never what the owner made there.
  */
 export async function createFileLink(drop: DropMeta, scopeId: string, name?: string): Promise<ShortLink> {
   const file = drop.file;
   const itemId = file?.itemId;
   if (!file || !itemId) throw new FileGoneError();
-  const shared = await shareFile(scopeId, itemId, drop.kind === 'image');
-  try {
-    return await createLink({
+  return createWithSharedFile({ scopeId, itemId, preview: drop.kind === 'image' }, shared =>
+    createLink({
       kind: 'file',
       dropId: drop.id,
       scopeId,
@@ -263,24 +262,15 @@ export async function createFileLink(drop: DropMeta, scopeId: string, name?: str
         size: file.size,
         // A file the browser couldn't type has none.
         mime: file.mime || 'application/octet-stream',
+        driveId: shared.driveId,
         itemId,
         viewUrl: shared.viewUrl,
         embedUrl: shared.embedUrl,
         permissions: shared.permissions,
       },
       ...(drop.text?.trim() ? { text: drop.text } : {}),
-    });
-  } catch (err) {
-    const made = shared.permissions
-      .filter(permission => permission.created)
-      .map(permission => ({ scopeId, itemId, permissionId: permission.permissionId }));
-    // mb.direct said no, so it kept nothing and they can go now. With no
-    // answer it may have kept the link, and every link to this file uses
-    // them: they go only once a fresh list shows no link to the drop.
-    const refused = err instanceof LinksHttpError && err.status < 500;
-    await releasePermissions(made, refused ? {} : { unlessLinked: drop.id });
-    throw err;
-  }
+    }),
+  );
 }
 
 /** Whether two entries are the same link: a custom name made again is a new one. */
@@ -294,9 +284,11 @@ export function sameLink(a: Pick<ShortLink, 'code' | 'createdAt'>, b: Pick<Short
  * owner's links to the file still uses them.
  */
 export async function revokeLink(link: Pick<ShortLink, 'code' | 'createdAt'>): Promise<void> {
-  const release = await deleteShortLink(link);
-  await changeMirror(links => links.filter(other => !sameLink(other, link)));
-  await releasePermissions(release);
+  await revokeWithReleases(async () => {
+    const release = await deleteShortLink(link);
+    await changeMirror(links => links.filter(other => !sameLink(other, link)));
+    return release;
+  });
 }
 
 /**
@@ -304,15 +296,18 @@ export async function revokeLink(link: Pick<ShortLink, 'code' | 'createdAt'>): P
  * stays on: the redeemed code stays bound to the account.
  */
 export async function deleteAllLinks(): Promise<void> {
-  // File links are revoked one by one first: a revoke retried after a lost
-  // answer still says which OneDrive permissions to remove, and an erase
-  // can't. The erase then answers for any made meanwhile.
+  // File links are revoked one by one first, so their OneDrive links are
+  // removed while mb.direct still lists them, and confirmed: the erase's
+  // own answer is all there is of what it hands over, so it should be
+  // nothing but links made meanwhile.
   await refreshLinks();
   for (const link of await getLinks()) {
     if (link.kind === 'file') await revokeLink(link);
   }
-  const release = await deleteMyData();
-  await changeMirror(() => []);
-  await releasePermissions(release);
+  await eraseWithReleases(async () => {
+    const release = await deleteMyData();
+    await changeMirror(() => []);
+    return release;
+  });
   await refreshPro();
 }
