@@ -1,0 +1,532 @@
+# Spec: your own domain for short links (Milkbox Pro)
+
+Status: proposed 2026-12-16, nothing built. Builds on
+[SHORT_LINKS_SPEC.md](SHORT_LINKS_SPEC.md), through its phase 4.
+`example.link` stands for the personal domain everywhere in this file; the
+real one never goes in this repository.
+
+## Summary
+
+Yes to both parts of the question.
+
+- **Your own domain, for your account only:** a small change. The links
+  Worker already runs on the Cloudflare account that holds the domain, so
+  the domain can point straight at it. No new service, no Azure change, no
+  extra cost.
+- **Any Pro user's domain:** the same design plus Cloudflare for SaaS, which
+  is available on the Free plan with 100 domains included. The user adds two
+  DNS records and taps Check. One thing needs a trial first: whether bare
+  domains (`example.link` rather than `go.example.link`) work for every DNS
+  host (see "Not proven yet").
+
+The recommended design in four rules:
+
+1. **A link is one link with up to two addresses.** A link put on your
+   domain opens at `example.link/<code>` and at `mb.direct/<code>`. Codes and
+   names stay in one shared pool.
+2. **Your domain opens only links you put on it.** Not other people's, and
+   not your own `mb.direct` links unless you say so.
+3. **Sign-in only ever happens at `mb.direct`.** A private link on your
+   domain forwards there. The personal domain has no API, no sign-in and no
+   cookies.
+4. **If the domain stops working, the links don't.** The app goes back to
+   showing their `mb.direct` addresses.
+
+## Decisions
+
+| Question | Recommendation |
+| --- | --- |
+| How does your domain reach the Worker? | A plain Worker **route** on its own zone, added in the dashboard. Not `wrangler.toml`, which is public. |
+| How do other people's? | Cloudflare for SaaS custom hostnames on the `mb.direct` zone (stage 2). |
+| Names | Shared with `mb.direct`. Separate names per domain can be added later without redoing anything. |
+| Which links open on the domain | Those with `links.host` set to it. New links by default; older ones by choice. |
+| Private links | `example.link/<code>` answers `302` to `https://mb.direct/<code>`, which asks for sign-in. |
+| How many domains | One per account. |
+| When Pro ends | Links on the domain keep opening, like other frozen links. The owner can remove the domain but not add or change one. |
+
+## What a visitor gets
+
+| Request | On `mb.direct` | On `example.link` |
+| --- | --- | --- |
+| `/<code>` on this domain, public | As today | The same: redirect, text page or file page, with the address staying on `example.link` |
+| `/<code>` on this domain, private | Sign-in gate | `302` to `https://mb.direct/<code>` |
+| `/<code>` of yours, not on this domain | As today | `404` |
+| `/<code>` of anyone else's | As today | `404` |
+| Revoked link that was on this domain | `410` | `410` |
+| `/` | Home page | A short page: what this is, and how to report abuse |
+| `/_/*` (styles, font, icon) | Served | Served |
+| `/.well-known/security.txt`, `/privacy`, `/terms` | Served (the last two in phase 6) | `302` to the same path on `mb.direct` |
+| `/api/*`, `/auth/*` | Served | `404` |
+
+A host that is neither `mb.direct` nor an active domain gets `404` for
+everything. An unknown host is never treated as `mb.direct`.
+
+### Why a link has to be put on the domain
+
+The simplest rule would be "all the owner's codes also open on their
+domain". It has a privacy hole. `mb.direct` pages never show who made a
+link, but anyone holding `mb.direct/k7q2xm4p` could try
+`example.link/k7q2xm4p`. If it opens, the link belongs to whoever owns
+`example.link`.
+
+So each link records the domain it was put on, if any, and the domain
+answers `404` for the rest. Using the domain is a deliberate choice, made
+per link, with the domain as the default. A link on your domain is publicly
+yours at both addresses.
+
+### Why private links go to `mb.direct`
+
+`example.link/<code>` is still the address to share, and it doesn't change
+if the link goes from public to private or back. Opening it lands the
+visitor on `mb.direct`, where sign-in works as it does now.
+
+- **No open redirect.** The destination is always `SITE_ORIGIN` plus a code
+  that passed `codeFromPath()`. `safeNext()` stays as it is.
+- **Nothing secret in a URL.** There is no ticket to hand over.
+- **Nothing new in Azure.** The one redirect URI stays.
+
+The alternative, handing the visitor back to the personal domain with a
+session, is unsafe as the code stands. `mb_s` holds an address and an
+account id and isn't tied to a host. Whoever controls a personal domain can
+point it at another server at any time, collect the cookies visitors' browsers
+send, and replay them at `mb.direct` to open other people's private links.
+Sessions tied to one host plus single-use tickets would fix that, but all
+they buy is a nicer address bar on a page that needs a Microsoft sign-in
+anyway.
+
+## Data model
+
+One migration, all additive, so the Worker that's live keeps working. It
+takes the next free number: `0004` if stage 1 ships before phase 5.
+
+```sql
+CREATE TABLE domains (
+  host             TEXT NOT NULL,     -- lower-case ASCII (punycode), no trailing dot
+  owner            TEXT NOT NULL,     -- oid
+  created_at       INTEGER NOT NULL,
+  verified_at      INTEGER,           -- null: claimed, not proven, serves nothing
+  failing_since    INTEGER,           -- stage 2: stopped pointing here
+  disabled_at      INTEGER,           -- admin takedown
+  disabled_reason  TEXT,
+  token            TEXT,              -- stage 2: the DNS proof; null if attached by hand
+  cf_hostname_id   TEXT,              -- stage 2: Cloudflare's id; null if attached by hand
+  checked_at       INTEGER,           -- stage 2
+  PRIMARY KEY (host, owner)
+);
+-- Any account may claim a host, but only one can have proven it.
+CREATE UNIQUE INDEX one_owner_per_domain ON domains(host) WHERE verified_at IS NOT NULL;
+CREATE UNIQUE INDEX one_domain_per_account ON domains(owner);
+
+ALTER TABLE links ADD COLUMN host TEXT;          -- null: mb.direct only
+ALTER TABLE retired_codes ADD COLUMN host TEXT;  -- so a revoked link answers 410 there too
+```
+
+Like migration 0002, it has the later stage's columns from the start, so
+stage 2 adds behaviour. The schema, the lookup below and the rules about who
+can claim what were run against the real migrations in a local SQLite
+database on 2026-12-16.
+
+**Lookup on a personal domain.** The join makes the isolation a property of
+the query: the link must be on this host, and the host must be proven and
+belong to the link's owner.
+
+```sql
+SELECT … FROM links
+JOIN domains ON domains.host = links.host AND domains.owner = links.owner
+WHERE links.code = ?1 AND links.host = ?2
+  AND domains.verified_at IS NOT NULL AND domains.disabled_at IS NULL
+```
+
+- **`mb.direct`'s own lookup doesn't change.**
+- **`retired_codes`:** a revoke copies the link's `host`. On a personal
+  domain only rows with that `host` answer `410`, because answering for any
+  retired code would reveal whose it was. Wherever the Worker blanks
+  `owner` there (an erase, the 30-day prune), it blanks `host` too.
+- **Names:** reserved names, the 3 to 32 character rule and the 30-day hold
+  are unchanged, and apply once for both addresses.
+- **Removing a domain** keeps `links.host`, so adding it back brings the
+  same links back. If someone else proves the domain later, the owner check
+  keeps the old links closed.
+
+### Separate names per domain, if wanted later
+
+With one pool, a name someone else took on `mb.direct` isn't free on your
+domain, and names need at least 3 characters, so `example.link/cv` can't be
+made. If that matters, add a table rather than change the key of `links`:
+
+```sql
+CREATE TABLE domain_names (
+  host TEXT NOT NULL, name TEXT NOT NULL, owner TEXT NOT NULL, code TEXT NOT NULL,
+  PRIMARY KEY (host, name)
+);
+```
+
+The link gets a random code on `mb.direct`, and the name exists only on the
+domain, which looks here first. Names could then be 1 character long. This
+is additive, so choosing the shared pool now closes nothing off.
+
+## API
+
+Stage 1:
+
+| Call | Change |
+| --- | --- |
+| `GET /api/me` | Adds `domain: { host, state }` when the account has one. Older apps ignore it. |
+| `POST /api/links` | Takes an optional `host`. It must be the caller's active domain, or `409 domain-inactive`. Without it the link is on `mb.direct` only, so older apps behave as before. |
+| `GET /api/links` and other link answers | Add `host`: the domain the link is on if that domain is working, otherwise `null`. The app shows `host ?? 'mb.direct'` and needs no logic of its own. |
+| `DELETE /api/me` | Also deletes the account's `domains` row, in the same transaction. |
+
+Stage 2:
+
+| Call | Does |
+| --- | --- |
+| `PUT /api/domain` `{ host }` | Claim a domain → its state and the DNS records to add. Pro only, and one at a time: with a domain already there it's `409 domain-exists`. Counts toward the daily creates. |
+| `POST /api/domain/check` | Look at DNS and Cloudflare now → the state. Uses the names limiter. |
+| `POST /api/domain/links` | Put every link the account already has on the domain. |
+| `DELETE /api/domain` | Remove it. Always allowed, Pro or not. |
+| `GET /api/admin/domains` | Every domain, its state and its owner's name. |
+| `POST /api/admin/domains/:host/disable` `{ reason }` | Takedown: every path on the host shows the "disabled" page. |
+
+The app calls the API only at `mb.direct`, so its tokens never go to a
+personal domain.
+
+## UX
+
+**No domain:** nothing changes. The link sheet is the same, and Settings ›
+Pro gains one line in stage 2, "Use your own domain".
+
+**With a domain:**
+
+- **Link sheet:** the fixed `mb.direct/` in front of the custom name becomes
+  a small menu: `example.link/` (selected) or `mb.direct/`. Nothing else is
+  added. Choosing `mb.direct/` is how to make a link that doesn't point back
+  to you.
+- **Copy, Share, QR and labels** use the address the link was made with.
+- **Settings › Pro**, stage 1, read-only: "Your domain: example.link. New
+  links use it, and they work at mb.direct too."
+
+**Stage 2 setup**, in the same place:
+
+1. "Use your own domain" opens one field and Continue.
+2. Two records with Copy buttons: a `CNAME` (or `ALIAS`) to
+   `domains.mb.direct`, and a `TXT` at `_milkbox.<domain>`. Then Check.
+3. One status line: "Waiting for DNS", "Getting a certificate", "On", or
+   "example.link isn't pointing at Milkbox any more. Your links still work
+   at mb.direct."
+4. Once on, if there are older links: "Use it for your 12 older links too".
+   The note under it says that anyone with one of those links could then
+   tell it's yours.
+5. Remove, with: "Addresses on example.link stop working. The same links
+   keep working at mb.direct."
+
+**Links already made** keep their `mb.direct` addresses, whatever you
+choose. Printed QR codes and sent messages aren't affected. In stage 1,
+putting older links on the domain is one optional SQL statement.
+
+## Ownership and lifecycle
+
+**Stage 1:** the proof is that you attached the domain in your own
+Cloudflare account and wrote the row yourself.
+
+**Stage 2:**
+
+- **Claim.** The host is checked: at least two labels, no IP addresses,
+  nothing under `mb.direct`, `stuntcamp.app`, `workers.dev` or `pages.dev`.
+  A claim reserves nothing, so nobody can block a domain by typing it in.
+- **Proof.** A `TXT` record at `_milkbox.<host>` holding a random token made
+  for this claim, which the Worker reads over DNS-over-HTTPS. The `CNAME`
+  alone isn't enough: Cloudflare accepts it as proof that a domain points
+  here, but not of *which Milkbox account* it belongs to. A domain left
+  pointing here after its owner removed it could be claimed by anyone.
+- **Only then** does the Worker ask Cloudflare for the custom hostname, so an
+  unproven claim never uses up a hostname or a certificate.
+- **The newest proof wins.** If another account proves the domain, the
+  previous row goes in the same transaction. That's the right answer when a
+  domain is sold, and the old owner's links stay closed on it.
+
+| Event | What happens |
+| --- | --- |
+| Domain lapses or points elsewhere | Visitors stop reaching Milkbox at once. The daily cron checks Cloudflare's status for the hostname and the `TXT` record; if either is wrong it sets `failing_since`, and the app shows `mb.direct` addresses. After 30 days the cron removes the domain. (Cloudflare also drops a hostname 7 days after it's Moved, but its docs describe that only for domains on Cloudflare.) In stage 1 you delete the row by hand. |
+| Pro ends | The domain keeps serving the frozen links. No changes except removing it. |
+| Owner removes it | Row deleted, Cloudflare hostname deleted. |
+| Account erased | As above, and every link is retired. |
+| Admin disables the domain | Every path there shows "disabled". The links still open at `mb.direct` unless they're disabled too. |
+| Admin disables all an account's links | Its domain is disabled as well. |
+
+D1 and Cloudflare can't share a transaction, so removals go through a small
+table (`domain_removals`: Cloudflare's hostname id and a time, no account)
+that the cron retries until Cloudflare confirms. Nothing can leave a domain
+serving by accident: without a `domains` row, the Worker answers `404`.
+
+## Security
+
+- **Host first, path second.** `index.ts` decides which site a request is for
+  before it looks at the path, so `/api` and `/auth` can't be reached on a
+  personal domain.
+- **No cookies on personal domains**, set or read. See "Why private links go
+  to `mb.direct`".
+- **HSTS:** `mb.direct` sends a year. Personal domains get one day, so
+  someone who later moves their domain to a plain-HTTP site isn't locked out
+  of it for a year.
+- **URL targets:** `checkTarget()` also refuses any *proven* personal domain,
+  for the same reason it refuses `mb.direct`: a chain of short links hides
+  where it goes. It must ignore unproven claims, or claiming `example.com`
+  would stop everyone linking to it. It matches the exact host, since the
+  rest of someone's domain is ordinary web pages.
+- **Lookalike domains** are the new abuse risk in stage 2: `bank-example.link`
+  showing a Milkbox page. Pro is invite-only, every page keeps the abuse
+  address, and admins see every domain and can disable one. Those domains are
+  served through your Cloudflare account, so complaints about them come to
+  you.
+- **The Cloudflare token** in stage 2 is a Worker secret limited to "SSL and
+  Certificates Write" on the `mb.direct` zone. It can't change DNS, the
+  Worker or the database.
+- **New outside calls** in stage 2: the Worker asks Cloudflare's API and its
+  DNS-over-HTTPS service about the domain, and sends nothing else. It still
+  never calls Graph.
+- **The host from the app's side** is validated like everything else the
+  service returns, since it goes into addresses people copy.
+
+## Everything else that assumes one domain
+
+| Where | Change |
+| --- | --- |
+| `shortUrlFor(code)`, `shortUrlLabel(code)` | Take the link. Six uses in `link-sheet.ts` (rows, QR, copy and share, revoke prompt, access legend, name prefix) and one in `settings-pro.ts`. |
+| `SITE_ORIGIN` | Stays a single value: the service's own address. The Worker derives "is this mb.direct?" from it, plus `mb.direct` itself, which is the host `wrangler dev` passes. |
+| Page footer | "mb.direct" links to `/`, which would be the personal domain's home. Make it absolute. |
+| Page titles ending "· mb.direct", and `HOME_PAGE` | Built per host. |
+| Abuse contact | `abuse@mb.direct` everywhere. Milkbox runs the service whatever the domain. |
+| `security.txt` | Redirects to `mb.direct`'s, whose `Canonical` line is then right. |
+| Link previews | Unchanged for public pages. A private link's preview comes from `mb.direct`'s gate page, so it still says only "Private link · Milkbox". |
+| Open counts | One count per link, both addresses together. A forwarded private link counts once it opens, as now. |
+| Rate limits | The Worker's limits are per account or per IP, not per host. Unchanged. `SHORT_LINKS_SPEC.md` also counts on a zone rule that limits `404`s per IP; Cloudflare counts by response status only from the Business plan up, so don't rely on it for either address. Random codes (31⁸) don't need it. |
+| Admin takedown by address (phase 5) | Accepts `https://example.link/<code>` and checks that the link is on that host. |
+| "Never show who made a link" | Still true of the pages. The README and review rules should add that a personal domain is itself a hint, chosen by the owner. |
+| What the service may hold | `SHORT_LINKS_SPEC.md`, the review rules, the README and Settings › About add "your domain". |
+
+## Stages
+
+### Stage 1: your domain
+
+Worker:
+
+- The migration.
+- `index.ts`: split by host, then by path. The personal site is a short
+  function: home, `/_/`, redirects for the service's own pages, codes.
+- `resolve.ts`: the joined lookup, and `302` for private links.
+- `links.ts`: accept and store `host`, return the effective one, copy it to
+  `retired_codes`, extend `checkTarget()`.
+- `api.ts`: `domain` in `/api/me`; delete the row on erase.
+- `pages.ts`: titles, home page and footer per host.
+
+App:
+
+- `links-api.ts`: `host` on links, `domain` on the Pro status, both
+  validated; `shortUrlFor(link)`.
+- `link-sheet.ts`: the menu. `settings-pro.ts`: the status line.
+
+There's no setup screen: you add the row once by hand.
+
+**Compatibility.** The app that's live ignores the new fields, makes links
+without `host`, and shows every link's `mb.direct` address, which works. A
+new app on the old Worker sees no `domain` and shows nothing.
+
+### Stage 2: any Pro user
+
+Adds the stage 2 API, the setup screen, the DNS check, the Cloudflare calls,
+the cron check and the admin list. It uses the same table, lookup, pages and
+app code. Your own domain stays as it is (`cf_hostname_id` is null, so the
+cron leaves it alone).
+
+In between, a friend's domain can be added by hand, once Cloudflare for SaaS
+is on (stage 2's manual steps 1 to 3): one custom hostname in the dashboard
+and one row. That's also the cheapest way to run the trial below.
+
+### With phases 4 and 5
+
+- **Phase 4 ships first.** Stage 1 changes the private-link gate's code and
+  relies on `SITE_ORIGIN`.
+- **Stage 1 fits before or after phase 5.** They touch different things, so
+  before is fine and gets your domain sooner. Phase 5's edit propagation
+  gets the new target rule free, since it goes through `checkTarget()`.
+- **Stage 2 comes after phase 5**, because it needs freezing and admin
+  takedown to exist before strangers' domains do.
+
+## Manual steps
+
+### Stage 1
+
+Order matters. **Deploy the Worker before step 2.** Today's Worker doesn't
+look at the host, so if the domain reached it first, every Milkbox user's
+links would open on it.
+
+1. Deploy the stage 1 Worker with the usual workflow. It applies the
+   migration.
+2. In the Cloudflare dashboard, on the `example.link` zone:
+   - **DNS › Records:** delete any `A`, `AAAA` or `CNAME` on the root, then
+     add `AAAA`, name `@`, address `100::`, proxied. It's a placeholder; no
+     server is behind it.
+   - **SSL/TLS › Edge Certificates:** check that the certificate is active,
+     and set the minimum TLS version to 1.2, as on `mb.direct`.
+3. **Workers & Pages › milkbox-links › Settings › Domains & Routes › Add ›
+   Route:** zone `example.link`, pattern `example.link/*`.
+4. **D1 › milkbox-links › Console.** Use the code of any link you've made;
+   this finds your account without handling its id:
+
+   ```sql
+   INSERT INTO domains (host, owner, created_at, verified_at)
+   SELECT 'example.link', owner, unixepoch() * 1000, unixepoch() * 1000
+   FROM links WHERE code = 'your-code';
+   ```
+
+   Optional, to put the links you've already made on the domain:
+
+   ```sql
+   UPDATE links SET host = 'example.link'
+   WHERE owner = (SELECT owner FROM domains WHERE host = 'example.link' AND verified_at IS NOT NULL);
+   ```
+
+5. Move the app's pin as usual, and reload Milkbox.
+
+Azure: nothing. GitHub's deploy token: nothing, because the deploy never
+touches the second zone.
+
+**Rolling back** to a Worker from before stage 1 means deleting the route
+first, for the same reason as the order above.
+
+### Stage 2, once
+
+On the `mb.direct` zone:
+
+1. **SSL/TLS › Custom Hostnames:** enable Cloudflare for SaaS. It may ask for
+   a payment method; the docs don't say.
+2. **DNS:** add `AAAA`, name `domains`, address `100::`, proxied, and set
+   `domains.mb.direct` as the fallback origin.
+3. **Workers route:** zone `mb.direct`, pattern `*/*`, Worker
+   `milkbox-links`. In the dashboard, not in `wrangler.toml`. It also matches
+   `mb.direct` itself, where routes run before Custom Domains; it's the same
+   Worker, so nothing changes.
+4. Create an API token with SSL and Certificates Write on `mb.direct` only,
+   and store it with `wrangler secret put CF_HOSTNAMES_TOKEN`.
+5. Deploy.
+
+Azure: nothing.
+
+### Why the routes stay out of `wrangler.toml`
+
+- The file is public, and would publish the domain.
+- A deploy sends Cloudflare the full list of custom domains in the config.
+  Reports differ on whether one added only in the dashboard survives that,
+  so a dashboard Custom Domain isn't safe here.
+- Wrangler 4.173.1 sends plain routes only if the config has some. It has
+  none, so a route added in the dashboard is left alone. **So don't add a
+  plain route to `wrangler.toml`**: the next deploy would send that list as
+  the Worker's routes, and `example.link` could stop working.
+
+Cloudflare recommends Custom Domains over routes for a Worker with no origin
+behind it. A route is the better fit here only because of the points above.
+
+## Cost
+
+| | Stage 1 | Stage 2 |
+| --- | --- | --- |
+| Cloudflare | Nothing new: a Free zone and a route | 100 hostnames included on the Free plan, then $0.10 each (the docs don't give the period; assume monthly), up to 50,000 |
+| Requests | Share the Worker's 100,000 a day on the Free plan | The same. Workers Paid is $5 a month if that's ever reached |
+| Certificates | Included | Included: 90 days, renewed automatically while the domain points here |
+| Azure | Nothing | Nothing |
+| The user | The domain's yearly renewal | The same |
+
+## Alternatives rejected
+
+| Alternative | Why not |
+| --- | --- |
+| **A redirect rule** from `example.link/*` to `mb.direct/*`, with no Worker change | Works today and costs nothing, but anyone's `mb.direct` code would open under your domain, so a stranger's link could wear your name. The app would still show `mb.direct`. |
+| **Pro users front it themselves** with a redirect at their registrar | The same problem unless the path names the domain (`mb.direct/~example.link/<code>`), visitors end up on `mb.direct`, and not every registrar's forwarding keeps paths or supports HTTPS. Worth keeping as the fallback for bare domains that Cloudflare for SaaS can't take. |
+| **A Workers Custom Domain** for your domain | Needs the domain in the public config, or a secret passed to every deploy plus a wider deploy token. One local `npm run deploy` without it might detach the domain. |
+| **Workers Custom Domains** for other people | Need their zone in your Cloudflare account. |
+| **Separate names per domain from the start** | Changing the key of `links` means rebuilding the table, and the live app identifies links by code alone. The later table above gets the same result additively. |
+| **All the owner's codes open on their domain** | Lets anyone test whose `mb.direct` link they're holding. |
+| **A redirect URI per domain in Azure** | At most 100 for apps that take personal accounts, no wildcards, and a manual step per user. |
+| **Sign-in handed back to the personal domain** | Session theft by whoever controls the domain, as described above. |
+| **One Worker per domain** | Two deploys and two copies of the secrets for the same behaviour. |
+
+## Not proven yet
+
+For stage 2, to try with one spare domain before building the setup screen:
+
+1. **Bare domains.** Cloudflare's supported setup is a `CNAME`, which many
+   DNS hosts don't allow on a bare domain. Cloudflare's "apex proxying",
+   which fixes that, is an Enterprise add-on. DNS hosts that flatten a root
+   `CNAME` or offer `ALIAS` should work, and Cloudflare's own DNS flattens,
+   but the docs don't promise it. Try a bare domain on Cloudflare DNS in
+   another account, and one on another DNS host.
+2. **Staying active.** Whether a flattened bare domain stays Active, or is
+   later marked Moved because no `CNAME` is visible. Check after a week, and
+   at the first certificate renewal.
+3. **Certificate checks over plain HTTP** aren't broken by the Worker's
+   redirect to HTTPS.
+
+If bare domains turn out unreliable, stage 2 offers subdomains
+(`go.example.link`) plus the redirect fallback, and says so in the first
+step of setup. Stage 1 isn't affected: your domain is a zone in your own
+account.
+
+## Verification
+
+Stage 1:
+
+1. A new link made with the domain selected opens at both addresses; Copy,
+   Share and the QR code give `example.link`.
+2. A link made with `mb.direct/` selected, and one made by another account,
+   both answer `404` on `example.link`.
+3. A private link on the domain forwards to `mb.direct`, signs in there and
+   opens. No `Set-Cookie` ever comes from `example.link`.
+4. Changing that link to public makes `example.link/<code>` open in place.
+5. `example.link/api/me`, `/auth/start` and `/auth/callback` answer `404`
+   or `405`, with no CORS headers.
+6. A revoked link on the domain answers `410` at both addresses. Any other
+   retired code answers `404` on `example.link`.
+7. A URL drop pointing at `example.link/…` is refused.
+8. The app that's live now still lists, makes and revokes links against the
+   new Worker.
+9. Deploy the Worker again: `example.link` still answers.
+10. Deleting the `domains` row makes `example.link` answer `404`, and the app
+    shows `mb.direct` addresses after its next refresh.
+11. `git grep` finds the real domain nowhere.
+
+Locally, `wrangler dev` has a `--host` option, which should let the personal
+site be tested without any DNS.
+
+Stage 2 adds:
+
+12. A claim without the `TXT` record never becomes active, even with the
+    `CNAME` in place.
+13. A second account can claim the same domain but not take it without its own
+    `TXT`. With it, the domain moves and the first account's links don't open
+    there.
+14. Pointing the domain elsewhere: the app says so within a day.
+15. Admin disable, Pro ending and erase behave as in the lifecycle table.
+
+## Sources
+
+Cloudflare and Microsoft pages read on 2026-12-16:
+
+- [Cloudflare for SaaS plans](https://developers.cloudflare.com/cloudflare-for-platforms/cloudflare-for-saas/plans/):
+  availability, 100 included, $0.10, apex proxying.
+- [Worker as origin](https://developers.cloudflare.com/cloudflare-for-platforms/cloudflare-for-saas/start/advanced-settings/worker-as-origin/):
+  `*/*` route and the `100::` placeholder.
+- [Apex proxying](https://developers.cloudflare.com/cloudflare-for-platforms/cloudflare-for-saas/start/advanced-settings/apex-proxying/)
+  and [CNAME flattening](https://developers.cloudflare.com/dns/cname-flattening/).
+- [Hostname statuses](https://developers.cloudflare.com/cloudflare-for-platforms/cloudflare-for-saas/domain-support/hostname-validation/validation-status/)
+  and [removing hostnames](https://developers.cloudflare.com/cloudflare-for-platforms/cloudflare-for-saas/domain-support/remove-custom-hostnames/):
+  Moved, then deleted after 7 days.
+- [Certificate renewal](https://developers.cloudflare.com/cloudflare-for-platforms/cloudflare-for-saas/security/certificate-management/issue-and-validate/renew-certificates/):
+  90 days.
+- [Create a custom hostname](https://developers.cloudflare.com/api/resources/custom_hostnames/methods/create/):
+  token permission.
+- [Workers Custom Domains](https://developers.cloudflare.com/workers/configuration/routing/custom-domains/),
+  [routes](https://developers.cloudflare.com/workers/configuration/routing/routes/)
+  and [pricing](https://developers.cloudflare.com/workers/platform/pricing/).
+- [Redirect URI limits](https://learn.microsoft.com/en-us/entra/identity-platform/reply-url)
+  (Microsoft).
+- Wrangler 4.173.1's source, for what a deploy does to routes and domains.
