@@ -21,6 +21,7 @@ import {
   validateProStatus,
   type ProStatus,
 } from './links-api';
+import { releasePermissions } from './link-sharing';
 import { clearPendingAction, getPendingAction, setPendingAction, type PendingAction } from './pending-actions';
 import { showToast } from '../components/toast';
 
@@ -227,6 +228,8 @@ export async function resumeProAction(action: ProAction): Promise<void> {
  * so Pro itself stays on.
  */
 export async function deleteProData(): Promise<void> {
-  await deleteMyData();
+  // Offered only to an account with no links, so there's nothing to release
+  // unless a link was made on another device meanwhile.
+  await releasePermissions(await deleteMyData());
   await refreshPro();
 }

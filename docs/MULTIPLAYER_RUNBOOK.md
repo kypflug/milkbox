@@ -9,7 +9,8 @@ Microsoft accounts before (and after) rollout.
 ## 1. Azure app registration (do this first)
 
 The app requests `Files.ReadWrite` incrementally — only when a user first
-creates or joins a shared chat. Register the permission:
+creates or joins a shared chat, or (Milkbox Pro) first shares a file with a
+short link. Register the permission:
 
 1. [portal.azure.com](https://portal.azure.com) → **Microsoft Entra ID** →
    **App registrations** → **Milkbox** (client id `2746e456-8b09-4d41-94df-564b79d791ed`,
@@ -46,7 +47,7 @@ switcher/header where noted with window-controls-overlay on and off, in a
 narrow and a wide window, on Windows, plus a phone.
 
 Setup & consent
-- [ ] Solo account that never touches chats is **never** shown the broad consent.
+- [ ] Solo account that never touches chats or file short links is **never** shown the broad consent.
 - [ ] HOST creates a chat → consent interstitial → Microsoft prompt appears **exactly once**; invite sheet opens with QR + link.
 - [ ] The header title ("Milkbox" or the chat's name, with a chevron) sits centred with the bottle, opens the chat menu centred under it, and is clickable with window-controls-overlay on and off, narrow and wide; in window-controls-overlay the rest of the strip still drags the window, and a long chat name truncates rather than running under the window controls or the bottle (check an installed app on Windows and macOS, since real control insets only exist there). Centred everywhere, in a browser tab, an installed app and on a phone, with one exception: an installed app with the overlay on and the window controls on the right (Windows, Linux, ChromeOS) keeps the bottle and title at the left of the title strip, and the menu hangs from the title's left edge; switching the overlay off (the chevron in the title bar) centres them. With the controls on the left (macOS, or a right-to-left install) the title strip centres them too, clear of the controls. Choosing a chat retitles the header and the OS window title; the unread badge shows beside the chevron.
 - [ ] iOS: tapping the composer (or the inline edit, the device name in Settings, a chat's name or the invite link) does not zoom the page in.

@@ -24,6 +24,14 @@ const BASE_HEADERS: Record<string, string> = {
 const PAGE_CSP =
   "default-src 'none'; style-src 'self'; font-src 'self'; img-src 'self'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'";
 const SCRIPT_PAGE_CSP = `${PAGE_CSP}; script-src 'self'`;
+/**
+ * A file page's image preview is OneDrive's embed link. CSP checks every
+ * redirect hop: 1drv.ms, then onedrive.live.com, then a thumbnail host under
+ * svc.ms that varies by account (southcentralus1-medias.svc.ms, …), which
+ * serves the image.
+ */
+const ONEDRIVE_IMAGES = 'https://1drv.ms https://onedrive.live.com https://*.svc.ms';
+const PREVIEW_PAGE_CSP = `${PAGE_CSP.replace("img-src 'self'", `img-src 'self' ${ONEDRIVE_IMAGES}`)}; script-src 'self'`;
 
 export function json(body: unknown, status = 200): Response {
   return new Response(JSON.stringify(body), {
@@ -43,13 +51,14 @@ export function text(body: string, status = 200): Response {
   });
 }
 
-export function page(body: string, status = 200, opts: { script?: boolean } = {}): Response {
+/** `script` loads the page script; `preview` also lets images come from OneDrive (and needs the script). */
+export function page(body: string, status = 200, opts: { script?: boolean; preview?: boolean } = {}): Response {
   return new Response(body, {
     status,
     headers: {
       ...BASE_HEADERS,
       'Content-Type': 'text/html; charset=utf-8',
-      'Content-Security-Policy': opts.script ? SCRIPT_PAGE_CSP : PAGE_CSP,
+      'Content-Security-Policy': opts.preview ? PREVIEW_PAGE_CSP : opts.script ? SCRIPT_PAGE_CSP : PAGE_CSP,
     },
   });
 }

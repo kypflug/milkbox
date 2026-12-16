@@ -430,10 +430,15 @@ export async function renderFeed(
     return { canEdit: own, canDelete: own || scope.role === 'host' };
   }
 
-  /** Short links (Pro): drops you wrote, URL and text for now, once they're sent. */
+  /**
+   * Short links (Pro): drops you wrote, once they're sent. A file or image
+   * drop also needs its file in OneDrive (its item id), where the link's
+   * sharing links go.
+   */
   function canShortLink(record: DropRecord, wrote: boolean): boolean {
-    const { kind } = record.meta;
-    return wrote && !record.state && (kind === 'link' || kind === 'text');
+    const { kind, file } = record.meta;
+    if (!wrote || record.state) return false;
+    return kind === 'link' || kind === 'text' || ((kind === 'file' || kind === 'image') && Boolean(file?.itemId));
   }
 
   /** This screen has been taken down. A refresh can still be under way. */

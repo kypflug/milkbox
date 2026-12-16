@@ -7,7 +7,7 @@
 import { canonicalCode, displayCode, hashCode, newCodeBody, ulid } from './codes';
 import { HttpError, json, noContent, readJsonObject } from './http';
 import type { Creator } from './jwt';
-import { eraseLinksStatements } from './links';
+import { ERASED_LINKS, eraseLinksStatements, eraseNeedsNewerApp, erasedReleases } from './links';
 import { entitlement, isAdmin, touchAccount } from './pro';
 
 const DAY_MS = 86_400_000;
@@ -29,18 +29,23 @@ export async function getMe(env: Env, creator: Creator): Promise<Response> {
 }
 
 /**
- * DELETE /api/me — erase the account: every link (its code retired, never
- * reissued) and the account row, in one transaction. A redeemed code stays
- * bound to the account id, so erasing data doesn't end Pro. The redeem and
- * create counters outlive this until their windows end, so erasing can't
- * reset a limit; the daily cron prunes them after that.
+ * DELETE /api/me[?release=1] — erase the account: every link (its code
+ * retired, never reissued) and the account row, in one transaction →
+ * `{ release }`, the OneDrive permissions its file links used, for the
+ * client to remove (see DELETE /api/links/:code). The client revokes its
+ * file links one by one first, which survives a lost response; this catches
+ * any made meanwhile. A redeemed code stays bound to the account id, so
+ * erasing data doesn't end Pro. The redeem and create counters outlive this
+ * until their windows end, so erasing can't reset a limit; the daily cron
+ * prunes them after that.
  */
-export async function deleteMe(env: Env, creator: Creator): Promise<Response> {
-  await env.DB.batch([
+export async function deleteMe(request: Request, env: Env, creator: Creator): Promise<Response> {
+  if (await eraseNeedsNewerApp(env, creator.oid, request)) throw new HttpError(409, 'update-app');
+  const results = await env.DB.batch<{ scope_id: string; od_item_id: string | null; od_permissions: string | null }>([
     ...eraseLinksStatements(env, creator.oid, Date.now()),
     env.DB.prepare('DELETE FROM accounts WHERE oid = ?1').bind(creator.oid),
   ]);
-  return noContent();
+  return json({ release: erasedReleases(results[ERASED_LINKS]?.results ?? []) });
 }
 
 /** Counters past their window are just account ids at rest. The daily cron

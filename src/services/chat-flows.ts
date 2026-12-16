@@ -14,11 +14,13 @@ import { ConsentRequiredError, hasShareConsent, initAuth, requestShareConsent } 
 import { GraphHttpError } from './graph';
 import * as coordinator from './sync-coordinator';
 import { clearPendingAction, getPendingAction, setPendingAction, type PendingAction } from './pending-actions';
+import { getDrop } from './db';
 import { showConsentInterstitial, showCreateChatSheet, showInviteSheet, showJoinProgress } from '../screens/chat-sheets';
 import { showToast } from '../components/toast';
 import { resumeProAction } from './pro';
 
 const CONSENT_DENIED_COPY = 'Milkbox needs OneDrive access for shared chats. You can try again anytime.';
+const LINK_CONSENT_DENIED_COPY = 'Milkbox needs OneDrive access to share a file. You can try again anytime.';
 
 /** Failure copy that names the OneDrive status — a report of "error 400"
  *  diagnoses itself, where a generic connection hint cannot. */
@@ -31,7 +33,7 @@ function openChat(chatId: string): void {
   location.hash = `#chat/${chatId}`;
 }
 
-async function beginShareConsent(action: ChatAction): Promise<void> {
+async function beginShareConsent(action: ShareAction): Promise<void> {
   await setPendingAction({ ...action, consentRequested: true });
 
   // iOS in-app sheet recovery — on desktop the redirect fires first and this
@@ -56,7 +58,10 @@ async function beginShareConsent(action: ChatAction): Promise<void> {
   }
 }
 
-type ChatAction = Exclude<PendingAction, { type: 'pro' }>;
+type ChatAction = Exclude<PendingAction, { type: 'pro' } | { type: 'link' }>;
+type LinkAction = Extract<PendingAction, { type: 'link' }>;
+/** The actions that wait on the share tier. */
+type ShareAction = ChatAction | LinkAction;
 
 /** Run an action that already holds share consent. */
 async function execute(action: ChatAction): Promise<void> {
@@ -163,6 +168,31 @@ export function startReconnectFlow(chatId: string): void {
 }
 
 /**
+ * A file's short link needs the share tier (OneDrive sharing links on the
+ * file). Explain, then ask Microsoft; on return the drop's link sheet opens
+ * again (resumeLink).
+ */
+export function startLinkConsent(scopeId: string, dropId: string): void {
+  showConsentInterstitial(() => {
+    void beginShareConsent({ type: 'link', scopeId, dropId, createdAt: Date.now() });
+  }, 'files');
+}
+
+async function resumeLink(action: LinkAction): Promise<void> {
+  await clearPendingAction();
+  const record = await getDrop(action.scopeId, action.dropId);
+  if (!record) {
+    showToast('That drop is gone, so there’s nothing to link.', 'error');
+    return;
+  }
+  // Imported here rather than at the top because link-sheet imports this
+  // module (startLinkConsent). It's in the main chunk anyway, through the
+  // feed, so Vite notes that this splits nothing off.
+  const { showLinkSheet } = await import('../screens/link-sheet');
+  showLinkSheet(record.meta, action.scopeId);
+}
+
+/**
  * Pick up whatever a redirect, sheet, or sign-in interrupted. Called from
  * enterApp() on every boot and from the iOS sheet-recovery listener.
  */
@@ -176,19 +206,20 @@ export async function resumePendingAction(): Promise<void> {
   }
 
   if (await hasShareConsent()) {
-    await execute(action);
+    if (action.type === 'link') await resumeLink(action);
+    else await execute(action);
     return;
   }
 
   if (action.consentRequested) {
     // We asked, we came back, and the grant still isn't there — denial.
     await clearPendingAction();
-    showToast(CONSENT_DENIED_COPY, 'error');
+    showToast(action.type === 'link' ? LINK_CONSENT_DENIED_COPY : CONSENT_DENIED_COPY, 'error');
     return;
   }
 
   // Not asked yet (e.g. the join was parked while signed out) — ask now.
   showConsentInterstitial(() => {
     void beginShareConsent(action);
-  });
+  }, action.type === 'link' ? 'files' : 'chats');
 }

@@ -17,9 +17,9 @@ built as an installable PWA. Live at [milkbox.stuntcamp.app](https://milkbox.stu
   Graph with the minimal `Files.ReadWrite.AppFolder` scope. There is no
   server for your feed or your chats — the app is static files, and your
   drops go only between your browser and OneDrive. The one exception is
-  Milkbox Pro's short links, below: what a link points to, and a text
-  drop's text, is stored by Milkbox's link service at `mb.direct`. Nothing
-  reaches it unless you turn Pro on.
+  Milkbox Pro's short links, below: what a link points to, a text drop's
+  text, and a file's name, size and caption are stored by Milkbox's link
+  service at `mb.direct`. Nothing reaches it unless you turn Pro on.
 - **Each drop is a tiny JSON** (`drops/<ulid>.json`) tracked by the Graph
   delta API; file payloads live beside them (`files/<ulid>/…`), uploaded
   resumably in 10 MiB chunks when large. Device profiles live separately in
@@ -30,9 +30,9 @@ built as an installable PWA. Live at [milkbox.stuntcamp.app](https://milkbox.stu
   layout plus a member registry; the host invites people with a OneDrive
   sharing link (shown as a QR code), and everyone syncs the folder directly —
   still no server. Because sharing reaches outside the app folder, the first
-  time you create or join a chat Milkbox asks — once, and only then — for the
-  broader delegated `Files.ReadWrite` permission; users who never touch
-  shared chats never see that prompt. OneDrive permissions are folder-wide,
+  time you create or join a chat, or share a file with a Pro short link,
+  Milkbox asks — once, and only then — for the broader delegated
+  `Files.ReadWrite` permission; users who do neither never see that prompt. OneDrive permissions are folder-wide,
   so the own-drops-only editing rules are enforced by the app's UI, not by
   OneDrive — invite people you trust.
 - **Offline-first.** The feed renders from IndexedDB instantly; sends queue
@@ -52,15 +52,20 @@ built as an installable PWA. Live at [milkbox.stuntcamp.app](https://milkbox.stu
   Cloudflare Worker at `mb.direct` ([`links-worker/`](links-worker)). Turning
   it on asks Microsoft, once, for a token that works only with that service
   and can't read your OneDrive.
-- **Pro makes short links** for your link and text drops:
+- **Pro makes short links** for your link, text, file and photo drops:
   `mb.direct/k7q2xm4p`, or a name you choose. Anyone with one can open it: a
-  link drop's goes straight to its address, and a text drop's shows the text
-  on a page at `mb.direct`. For that, `mb.direct` keeps your Microsoft
-  account id and display name and, for each link, the address or text it
-  shows and how often it was opened. It keeps nothing about who opens a
-  link, and it never receives your files or a OneDrive token. A link holds a
-  copy of its drop as it was when you made it, so editing or deleting the
-  drop doesn't change it: revoke it from the drop or in Settings › Pro, which
+  link drop's goes straight to its address, a text drop's shows the text on
+  a page at `mb.direct`, and a file's shows its name, size and caption (and
+  a photo's preview) with an "Open in OneDrive" button. For a file, Milkbox
+  puts OneDrive's own "anyone with the link" sharing link on it from your
+  browser; the file stays in your OneDrive. For all this, `mb.direct` keeps
+  your Microsoft account id and display name and, for each link, the
+  address, text or file details it shows, the OneDrive link it opens, and
+  how often it was opened. It keeps nothing about who opens a link, and it
+  never receives your files or a OneDrive token. A link holds a copy of its
+  drop as it was when you made it, so editing or deleting the drop doesn't
+  change it (though a deleted file can't be opened): revoke it from the drop
+  or in Settings › Pro, which removes a file's OneDrive sharing link too, and
   can also delete every link and the rest of what `mb.direct` keeps. The id
   stays only on the code you redeemed, because that is what makes you Pro.
 

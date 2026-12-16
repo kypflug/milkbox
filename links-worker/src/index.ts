@@ -35,7 +35,7 @@ async function route(request: Request, env: Env, path: string): Promise<Response
 
   if (path === '/api/me') {
     if (method === 'GET') return getMe(env, creator);
-    if (method === 'DELETE') return deleteMe(env, creator);
+    if (method === 'DELETE') return deleteMe(request, env, creator);
     throw new HttpError(405, 'method-not-allowed');
   }
   if (path === '/api/redeem') {

@@ -35,7 +35,12 @@ export type PendingAction =
    * consent redirect. The code is the user's own, typed a moment ago; the
    * record is cleared on return, and goes stale after 15 minutes like any.
    */
-  | { type: 'pro'; code?: string; createdAt: number; consentRequested?: boolean };
+  | { type: 'pro'; code?: string; createdAt: number; consentRequested?: boolean }
+  /**
+   * Milkbox Pro: a file link, across the share-tier consent redirect. On
+   * return the drop's link sheet opens again, for the user to make it.
+   */
+  | { type: 'link'; scopeId: string; dropId: string; createdAt: number; consentRequested?: boolean };
 
 export async function getPendingAction(): Promise<PendingAction | null> {
   const action = await getSetting<PendingAction>(KEY);

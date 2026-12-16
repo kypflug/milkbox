@@ -45,10 +45,12 @@ export const PRO_SECTIONS_HTML = `
 export const PRO_ABOUT_HTML = `
           <p class="settings-hint" data-pro-about hidden>
             Pro is the exception: Milkbox’s link service at <span class="settings-mono">mb.direct</span>
-            keeps your account id and name and, for each short link, the address it goes to or the
-            text it shows. Links keep working, even if you delete their drops or this folder, until you
-            revoke them or delete them all in Settings › Pro. The id stays only on the upgrade code you
-            redeemed, because that’s what makes you Pro.
+            keeps your account id and name and, for each short link, the address it goes to, the text it
+            shows, or a file’s name, size and caption and the OneDrive sharing link it opens (the file
+            itself stays in your OneDrive). Links keep working, even if you delete their drops or this
+            folder, until you revoke them or delete them all in Settings › Pro; only a file link’s file
+            can’t be opened once its drop is deleted. The id stays only on the upgrade code you redeemed,
+            because that’s what makes you Pro.
           </p>`;
 
 const EXPIRY_CHOICES: Array<{ days: number | null; label: string }> = [
@@ -104,7 +106,8 @@ function linkWhat(link: ShortLink): string {
     const words = (link.excerpt ?? '').replace(/\s+/g, ' ').trim();
     return words ? `Text: “${words.length > 48 ? `${words.slice(0, 47).trimEnd()}…` : words}”` : 'Text';
   }
-  return 'File';
+  const name = link.file?.name;
+  return name ? `File: ${name.length > 48 ? `${name.slice(0, 47).trimEnd()}…` : name}` : 'File';
 }
 
 function linkRowHtml(link: ShortLink): string {
@@ -127,7 +130,7 @@ function linksHtml(record: ProRecord, links: ShortLink[]): string {
     return `
       ${
         canMakeLinks(record)
-          ? '<p class="settings-hint">To make a short link, use the link button on one of your link or text drops.</p>'
+          ? '<p class="settings-hint">To make a short link, use the link button on one of your drops.</p>'
           : ''
       }
       <div class="settings-actions">
@@ -314,7 +317,9 @@ export function mountProSettings(panel: HTMLElement): ProSettingsApi {
               link.opens,
               link.lastOpenedAt,
               link.disabledAt,
+              link.disabledReason,
               link.expiresAt,
+              link.file?.name ?? null,
             ]),
           }
         : null,

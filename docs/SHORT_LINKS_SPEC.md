@@ -2,8 +2,9 @@
 
 Status: in progress. Decisions taken 2026-12-14. All five spikes ran on
 2026-12-14 and 2026-12-15, and their results are folded in below (summary in
-"Spikes"). Phase 1 (upgrade codes) shipped on 2026-12-15; phase 2 (public URL
-and text links) is built (see "Implementation phases").
+"Spikes"). Phase 1 (upgrade codes) and phase 2 (public URL and text links)
+shipped on 2026-12-15; phase 3 (public file links) is built (see
+"Implementation phases").
 
 ## Summary
 
@@ -239,7 +240,12 @@ Details:
     (`southcentralus1-medias.svc.ms`, `centralus1-mediap.svc.ms`). Once, in
     a browser signed in to Microsoft,
     OneDrive answered `503` and the retry worked, so the preview retries
-    once and then falls back to a plain file tile.
+    once and then falls back to a plain file tile. In phase 3's local test
+    the image loaded in Edge 159 signed in to Microsoft, but never in the
+    Claude desktop app's built-in browser (also signed in), where the
+    request carrying cookies looped (`ERR_TOO_MANY_REDIRECTS`) and the page
+    showed the tile. Verification 20 decides whether that's that browser
+    alone.
   - **PDFs:** the embed URL ends at OneDrive's embed viewer. Its final
     response carries no `X-Frame-Options` or `frame-ancestors` (an
     intermediate redirect does), so an inline PDF preview in an iframe is
@@ -395,10 +401,16 @@ CREATE INDEX links_by_drop  ON links(owner, drop_id);
 CREATE INDEX links_by_item  ON links(owner, od_item_id);  -- shared permissions
 
 CREATE TABLE retired_codes (
-  code        TEXT PRIMARY KEY,
-  owner       TEXT NOT NULL,
-  custom      INTEGER NOT NULL,
-  retired_at  INTEGER NOT NULL
+  code            TEXT PRIMARY KEY,
+  owner           TEXT NOT NULL,
+  custom          INTEGER NOT NULL,
+  retired_at      INTEGER NOT NULL,
+  -- From phase 3 (migration 0003): a retired file link's OneDrive half, so a
+  -- retried revoke can work out `release` again. Cleared once the hold ends
+  -- (30 days), and at once by an erase.
+  scope_id        TEXT,
+  od_item_id      TEXT,
+  od_permissions  TEXT
 );
 ```
 
@@ -418,10 +430,10 @@ Milkbox API: JSON, CORS allowing only `https://milkbox.stuntcamp.app` and
 | `POST /api/redeem` `{ code }` | Bind the code to the caller → the same body as `/api/me`. Errors: `invalid-code` (400 malformed, 404 unknown or revoked), `code-used` (409), `code-expired` (410), `already-pro` (409, code not spent), `rate-limited` (429). |
 | `GET /api/links[?before=<cursor>]` | The caller's links, newest first, 500 a page → `{ links, next }`; the cursor is `<createdAt>.<code>`. Every field except `od_*`, with the text cut to a 200-character `excerpt` (the client has the drop). Pro or not, so a frozen link can still be seen and revoked. |
 | `GET /api/names/:name` | `{ available, reason? }` for a custom name: taken, reserved, held, or malformed. Pro only, 60 a minute per account. |
-| `POST /api/links` | Create. Body: `kind, visibility, dropId, scopeId, name?, url \| text \| file{…, targetUrl, embedUrl?, itemId, permissions}, allowedEmails?, expiresAt?` → `201` with the link as `GET /api/links` describes it. The client builds the address from the code and its own idea of the service's origin, so local development links point at `wrangler dev`. Pro only. A taken `name` is a `409` (`name-taken`, or `name-held` within someone else's 30 days). Kinds and visibilities a phase hasn't reached are `400 unsupported`. |
+| `POST /api/links` | Create. Body: `kind, visibility, dropId, scopeId, name?, url \| text \| file{ name, size, mime, itemId, viewUrl, embedUrl?, permissions: [{ permissionId, kind, created }] }, allowedEmails?, expiresAt?`, with a file's caption as `text` → `201` with the link as `GET /api/links` describes it. The client builds the address from the code and its own idea of the service's origin, so local development links point at `wrangler dev`. Pro only. A taken `name` is a `409` (`name-taken`, or `name-held` within someone else's 30 days). Kinds and visibilities a phase hasn't reached are `400 unsupported`. |
 | `PATCH /api/links/:code` | Update text/url/caption, visibility, emails, expiry. Owner + pro, not frozen. |
-| `DELETE /api/links/:code[?created=<createdAt>]` | Delete. Owner, always allowed. Returns `{ release: [{ itemId, permissionId }] }`: the OneDrive permissions that no other live link of the owner uses and that weren't adopted, for the client to delete. `created` pins the link: an owner can revoke a custom name and make it again, and a revoke aimed at the old link leaves the new one alone (the old one counts as already revoked). |
-| `DELETE /api/me` | Erase the caller: every link (retired, not reissued), the account row. A redeemed code stays bound, so erasing data doesn't end pro. Phase 1 has only the account row to erase. |
+| `DELETE /api/links/:code[?created=<createdAt>]&release=1` | Delete. Owner, always allowed. Returns `{ release: [{ scopeId, itemId, permissionId }] }`: the OneDrive permissions that no other live link of the owner uses and that weren't adopted, for the client to delete. A retry after a lost answer gets the list again, worked out from the retired code. Without `release=1` (a client from before phase 3, which would drop the list), a file link answers `409 update-app` and stays. `created` pins the link: an owner can revoke a custom name and make it again, and a revoke aimed at the old link leaves the new one alone (the old one counts as already revoked). |
+| `DELETE /api/me?release=1` | Erase the caller: every link (retired, not reissued), the account row. A redeemed code stays bound, so erasing data doesn't end pro. Returns `{ release }` as a revoke does, for every file link it erased. Without `release=1`, an account with a file link gets `409 update-app` and nothing is erased. |
 | `POST /api/admin/codes` | Mint `{ label?, expiresAt? }` → `{ id, code, label, expiresAt }` (plaintext only here). `expiresAt` defaults to 30 days, `null` means never, at most a year. |
 | `GET /api/admin/codes[?before=<id>]` | Newest first, 100 a page, with status and redeemer name → `{ codes, next }`; `next` is the cursor for the page after, or null. Settings › Admin shows "Show older codes" while there's one. |
 | `POST /api/admin/codes/:id/revoke` | Revoke `{ disableLinks? }`; freezes the redeemer's links, or disables them all. |
@@ -607,6 +619,12 @@ Cloudflare Email Routing rule, turned on 2026-12-15; it's on the home page,
 in every page's footer and in `SECURITY.md`. `security.txt` keeps GitHub's
 private reporting as its only contact, since it's for vulnerabilities.
 
+**Done in phase 3:** `README.md:15–18` and the Pro bullet now cover file
+links (and that the file stays in OneDrive); `README.md:28–31`, the runbook
+(both places), the `auth.ts` comment and the review rules say a first file
+link asks for `Files.ReadWrite` too; the consent interstitial has its file
+variant; and the About line says what a file link keeps.
+
 ## Public repository
 
 The Worker's source, config and migrations will be public. That's fine as long
@@ -729,7 +747,39 @@ Tokens were decoded in the page, and only their claims were recorded.
    the Worker so its headers apply); the font and favicon are copies of the
    app's.
 3. **File links, public.** OneDrive `createLink` (+ embed), file landing
-   page, compensation on failure.
+   page, compensation on failure. Built:
+   - The client makes the view link (and, for an image, the embed link)
+     first, with the share tier; the first time, the link sheet hands over
+     to the consent interstitial's file variant, and the sheet opens again
+     when Microsoft sends the user back (a `link` pending action). It sends
+     each permission with `created` (OneDrive answered `201`), and the
+     Worker stores a `200` that no live link of the owner records as
+     `adopted`.
+   - Compensation: if mb.direct refuses the create (a `4xx`), the
+     permissions this attempt created are deleted at once. With no answer
+     (network, `5xx`) the link may exist, so they go on a durable list
+     (`milkbox:link-releases`) marked with the drop, and are deleted only
+     once a fresh `GET /api/links` shows no link to that drop. Revoke and
+     erase put what they couldn't delete (offline, say) on the same list;
+     it's retried after every refresh. A new link to the file takes its
+     permissions back off the list.
+   - "Delete all my links" revokes each file link before the erase, so a
+     lost answer can be retried.
+   - The landing page shows the name, type, size and caption, and "Open in
+     OneDrive". Images get the inline preview, loaded straight from
+     OneDrive; PDFs get none until Verification 20.
+   - Tested locally end to end on the private feed. File links in chats go
+     through the chat's drive and aren't tested yet.
+   - Known race: if one device revokes a file's last link while another
+     makes a new link to the same file, the new link can get the permission
+     the first device is deleting (OneDrive answers `200`). It's stored as
+     adopted and the new link's OneDrive URL stops working; revoking it and
+     making it again fixes it.
+   - Sign-out empties the device's store, the release list with it. Opening
+     Settings retries the list, so only a removal that fails while Settings
+     is open and is followed by sign-out is lost: that "anyone" link stays
+     on the file (OneDrive's Manage access shows it) after its short link
+     is gone.
 4. **Private links.** Visitor sign-in, allowed-email gate, OneDrive invites,
    Change access.
 5. **Lifecycle.** Edit and delete propagation through `link-outbox`,

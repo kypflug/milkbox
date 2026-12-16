@@ -1,12 +1,12 @@
 /**
- * GET /<code>: a URL link redirects, a text link shows its page. Phase 2
- * resolves public URL and text links; anything else is "nothing here" until
- * its phase. An opened link counts once per real visit: not for HEAD, not
- * for a browser's prefetch, not for link-preview bots.
+ * GET /<code>: a URL link redirects, a text or file link shows its page.
+ * Public links only: a private one is "nothing here" until phase 4. An
+ * opened link counts once per real visit: not for HEAD, not for a browser's
+ * prefetch, not for link-preview bots.
  */
 
 import { page, redirect } from './http';
-import { DISABLED_PAGE, EXPIRED_PAGE, GONE_PAGE, NOT_FOUND_PAGE, textPage } from './pages';
+import { DISABLED_PAGE, EXPIRED_PAGE, GONE_PAGE, NOT_FOUND_PAGE, filePage, textPage } from './pages';
 
 /**
  * Link-preview fetchers and crawlers, by the names they fetch under
@@ -30,6 +30,10 @@ interface Resolved {
   visibility: 'public' | 'private';
   target_url: string | null;
   text: string | null;
+  embed_url: string | null;
+  file_name: string | null;
+  file_size: number | null;
+  file_mime: string | null;
   expires_at: number | null;
   disabled_at: number | null;
   created_at: number;
@@ -37,7 +41,8 @@ interface Resolved {
 
 export async function resolve(request: Request, env: Env, ctx: ExecutionContext, code: string): Promise<Response> {
   const row = await env.DB.prepare(
-    'SELECT kind, visibility, target_url, text, expires_at, disabled_at, created_at FROM links WHERE code = ?1',
+    `SELECT kind, visibility, target_url, text, embed_url, file_name, file_size, file_mime, expires_at, disabled_at, created_at
+     FROM links WHERE code = ?1`,
   )
     .bind(code)
     .first<Resolved>();
@@ -48,13 +53,27 @@ export async function resolve(request: Request, env: Env, ctx: ExecutionContext,
   if (row.disabled_at !== null) return page(DISABLED_PAGE, 410);
   const now = Date.now();
   if (row.expires_at !== null && row.expires_at <= now) return page(EXPIRED_PAGE, 410);
-  // Private links (phase 4) and file links (phase 3) don't resolve yet.
+  // Private links don't resolve until phase 4.
   if (row.visibility !== 'public') return page(NOT_FOUND_PAGE, 404);
 
   let response: Response;
   if (row.kind === 'url' && row.target_url) response = redirect(row.target_url);
   else if (row.kind === 'text' && row.text !== null) response = page(textPage(row.text), 200, { script: true });
-  else return page(NOT_FOUND_PAGE, 404);
+  else if (row.kind === 'file' && row.target_url && row.file_name) {
+    const preview = Boolean(row.embed_url && row.file_mime?.startsWith('image/'));
+    response = page(
+      filePage({
+        name: row.file_name,
+        size: row.file_size,
+        mime: row.file_mime,
+        caption: row.text,
+        viewUrl: row.target_url,
+        embedUrl: preview ? row.embed_url : null,
+      }),
+      200,
+      { preview },
+    );
+  } else return page(NOT_FOUND_PAGE, 404);
 
   if (isVisit(request)) {
     // The count is for the link this visit saw: a custom name revoked and

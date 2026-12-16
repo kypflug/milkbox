@@ -118,7 +118,7 @@ a:hover {
   margin-top: 18px;
 }
 
-.lp-actions:not(:has(button:not([hidden]))) {
+.lp-actions:not(:has(:is(button, a):not([hidden]))) {
   display: none;
 }
 
@@ -138,6 +138,84 @@ a:hover {
 
 .lp-button:hover {
   background: var(--accent-hover);
+  color: var(--on-accent);
+}
+
+a.lp-button {
+  display: inline-block;
+  text-decoration: none;
+}
+
+/* A file link: an image's preview, then the file's tile. */
+.lp-preview {
+  margin: 20px 0 0;
+  min-height: 120px;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  border: 1px solid var(--hairline);
+  border-radius: 8px;
+  background: var(--ground);
+  overflow: hidden;
+}
+
+.lp-preview[hidden] {
+  display: none;
+}
+
+.lp-preview img {
+  display: block;
+  max-width: 100%;
+  max-height: 70vh;
+  height: auto;
+}
+
+.lp-preview:not(.lp-preview-loaded) img {
+  visibility: hidden;
+}
+
+.lp-file {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  margin: 20px 0 0;
+  padding: 12px 14px;
+  border: 1px solid var(--hairline);
+  border-radius: 8px;
+}
+
+.lp-file-icon {
+  display: inline-flex;
+  flex: none;
+  color: var(--accent);
+  font-size: 28px;
+}
+
+.lp-file-main {
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+}
+
+.lp-file-name {
+  font-weight: 600;
+  overflow-wrap: anywhere;
+}
+
+.lp-file-meta {
+  color: var(--ink-2);
+  font-size: 14px;
+}
+
+.lp-caption {
+  margin-top: 16px;
+}
+
+.lp-note {
+  margin: 10px 0 0;
+  color: var(--ink-2);
+  font-size: 14px;
+  text-align: right;
 }
 
 .lp-button:focus-visible {

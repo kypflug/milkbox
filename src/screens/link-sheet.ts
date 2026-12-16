@@ -6,13 +6,20 @@
  * an optional custom name checked as it's typed. Making one needs a
  * connection; nothing is queued. Everything mb.direct returns is escaped
  * before it's drawn.
+ *
+ * A file or image drop's link also puts OneDrive sharing links on the file,
+ * which needs the share tier: the first time, the sheet hands over to the
+ * consent flow, and comes back after it.
  */
 
 import QRCode from 'qrcode';
 import { showToast } from '../components/toast';
 import { ConsentRequiredError } from '../services/auth';
+import { startLinkConsent } from '../services/chat-flows';
+import { GraphHttpError } from '../services/graph';
+import { FileGoneError } from '../services/link-sharing';
 import { checkLinkName, LinksHttpError, shortUrlFor, shortUrlLabel, type NameCheck, type ShortLink } from '../services/links-api';
-import { createLink, isLive, linksForDrop, onLinksChange, revokeLink, sameLink } from '../services/links';
+import { createFileLink, createLink, isLive, linksForDrop, onLinksChange, revokeLink, sameLink } from '../services/links';
 import type { DropMeta } from '../types';
 import { escapeAttr, escapeHtml } from '../utils/storage';
 import { openModal } from './chat-sheets';
@@ -45,11 +52,21 @@ export function describeLinkError(err: unknown): string {
         return 'Too many tries. Wait a minute and try again.';
       case 'not-found':
         return 'That link no longer exists.';
+      case 'bad-file':
+        return 'mb.direct couldn’t use OneDrive’s link for this file. Try again.';
+      case 'update-app':
+        return 'This version of Milkbox can’t do that. Reload the app and try again.';
       default:
         return `mb.direct couldn’t do that (error ${err.status}). Try again.`;
     }
   }
-  if (err instanceof ConsentRequiredError) return 'Milkbox needs your permission to use mb.direct. Reconnect in Settings › Pro.';
+  if (err instanceof FileGoneError) return 'This drop’s file isn’t in OneDrive any more, so it can’t be shared.';
+  if (err instanceof GraphHttpError) return `OneDrive couldn’t share this file (error ${err.status}). Try again.`;
+  if (err instanceof ConsentRequiredError) {
+    return err.tier === 'links'
+      ? 'Milkbox needs your permission to use mb.direct. Reconnect in Settings › Pro.'
+      : 'Milkbox needs your permission to share files in OneDrive. Try again to give it.';
+  }
   return 'Couldn’t reach mb.direct. Check your connection and try again.';
 }
 
@@ -87,7 +104,19 @@ function nameProblemText(check: NameCheck): string {
   }
 }
 
+/** What a new link does, said before it's made. */
+function createIntro(drop: DropMeta): string {
+  if (drop.kind === 'file' || drop.kind === 'image') {
+    const kept = drop.text?.trim() ? 'the file’s name and caption as they are' : 'the file’s name as it is';
+    return `Anyone with the link can open this file in OneDrive and download it. The link’s page keeps
+      ${kept} now. Revoking the link also removes its OneDrive sharing link.`;
+  }
+  return `Anyone with the link can open it. It keeps a copy of this drop as it is now,
+      so editing or deleting the drop won’t change it: revoke it here instead.`;
+}
+
 export function showLinkSheet(drop: DropMeta, scopeId: string): void {
+  const isFile = drop.kind === 'file' || drop.kind === 'image';
   const modal = openModal(
     'Short link',
     `
@@ -100,8 +129,7 @@ export function showLinkSheet(drop: DropMeta, scopeId: string): void {
       <button class="chat-modal-secondary" type="button" data-action="another">Make another link</button>
     </div>
     <form class="link-create" data-link-create hidden>
-      <p class="chat-modal-text">Anyone with the link can open it. It keeps a copy of this drop as it is now,
-      so editing or deleting the drop won’t change it: revoke it here instead.</p>
+      <p class="chat-modal-text">${createIntro(drop)}</p>
       <label class="chat-field-label" for="linkNameInput">Custom name (optional)</label>
       <div class="link-name-row">
         <span class="link-name-prefix">${escapeHtml(shortUrlLabel(''))}</span>
@@ -270,13 +298,12 @@ export function showLinkSheet(drop: DropMeta, scopeId: string): void {
     updateCreate();
     try {
       const name = typedName();
-      const link = await createLink({
-        kind: drop.kind === 'link' ? 'url' : 'text',
-        dropId: drop.id,
-        scopeId,
-        ...(name ? { name } : {}),
-        ...(drop.kind === 'link' ? { url: drop.url ?? '' } : { text: drop.text ?? '' }),
-      });
+      const base = { dropId: drop.id, scopeId, ...(name ? { name } : {}) };
+      const link = isFile
+        ? await createFileLink(drop, scopeId, name || undefined)
+        : drop.kind === 'link'
+          ? await createLink({ ...base, kind: 'url', url: drop.url ?? '' })
+          : await createLink({ ...base, kind: 'text', text: drop.text ?? '' });
       links = [link, ...links.filter(other => other.code !== link.code)];
       nameInput.value = '';
       nameState = { name: '', check: null };
@@ -285,6 +312,12 @@ export function showLinkSheet(drop: DropMeta, scopeId: string): void {
       draw({ showForm: false });
       showToast('Link created');
     } catch (err) {
+      if (err instanceof ConsentRequiredError && err.tier === 'share') {
+        // The first file link: Microsoft asks, and this sheet opens again after.
+        modal.close();
+        startLinkConsent(scopeId, drop.id);
+        return;
+      }
       showToast(describeLinkError(err), 'error');
     } finally {
       creating = false;
