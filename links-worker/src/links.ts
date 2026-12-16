@@ -94,8 +94,11 @@ function checkTarget(value: unknown, request: Request): string {
   if (url.protocol !== 'https:' && url.protocol !== 'http:') throw new HttpError(400, 'bad-url');
   // `https://bank.example@evil.example` reads as the bank and goes to evil.
   if (url.username || url.password) throw new HttpError(400, 'bad-url');
-  const host = url.hostname.toLowerCase();
-  if (host === 'mb.direct' || host.endsWith('.mb.direct') || url.host === new URL(request.url).host) {
+  // `mb.direct.` (fully qualified, with the root's dot) is mb.direct too.
+  const bare = (host: string) => host.toLowerCase().replace(/\.+$/, '');
+  const host = bare(url.hostname);
+  const self = new URL(request.url);
+  if (host === 'mb.direct' || host.endsWith('.mb.direct') || (host === bare(self.hostname) && url.port === self.port)) {
     throw new HttpError(400, 'self-link');
   }
   if (url.href.length > MAX_URL) throw new HttpError(400, 'bad-url');

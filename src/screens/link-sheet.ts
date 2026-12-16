@@ -139,7 +139,7 @@ export function showLinkSheet(drop: DropMeta, scopeId: string): void {
 
   function cleanup(): void {
     clearTimeout(checkTimer);
-    window.removeEventListener('online', updateCreate);
+    window.removeEventListener('online', onOnline);
     window.removeEventListener('offline', updateCreate);
   }
 
@@ -205,6 +205,21 @@ export function showLinkSheet(drop: DropMeta, scopeId: string): void {
     createButton.disabled = creating || !online || !nameReady();
   }
 
+  function nameWellFormed(name: string): boolean {
+    return NAME_SHAPE.test(name) && !name.includes('--');
+  }
+
+  /** Back online: a name whose check failed (or never ran) offline is checked now. */
+  function onOnline(): void {
+    const name = typedName();
+    if (name && nameWellFormed(name) && nameState.name === name && nameState.check === null) {
+      clearTimeout(checkTimer);
+      nameStatus.textContent = 'Checking…';
+      void checkName(name);
+    }
+    updateCreate();
+  }
+
   async function checkName(name: string): Promise<void> {
     const seq = ++checkSeq;
     try {
@@ -235,7 +250,7 @@ export function showLinkSheet(drop: DropMeta, scopeId: string): void {
     nameState = { name, check: null };
     if (!name) {
       nameStatus.textContent = '';
-    } else if (!NAME_SHAPE.test(name) || name.includes('--')) {
+    } else if (!nameWellFormed(name)) {
       nameStatus.textContent = nameProblemText({ available: false, reason: 'malformed' });
     } else {
       nameStatus.textContent = 'Checking…';
@@ -324,7 +339,7 @@ export function showLinkSheet(drop: DropMeta, scopeId: string): void {
     }
   });
 
-  window.addEventListener('online', updateCreate);
+  window.addEventListener('online', onOnline);
   window.addEventListener('offline', updateCreate);
 
   void (async () => {

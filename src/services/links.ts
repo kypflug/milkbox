@@ -24,6 +24,8 @@ import {
 import { getProRecord, onProChange, refreshPro, type ProRecord } from './pro';
 
 const LINKS_KEY = 'milkbox:links';
+/** Held for every write to the mirror, by every tab, so no write is lost to another. */
+const LINKS_LOCK = 'milkbox:links';
 
 const listeners = new Set<() => void>();
 
@@ -37,10 +39,16 @@ function notify(): void {
   for (const listener of listeners) listener();
 }
 
-/** The mirrored links, newest first; empty when there are none (or Pro was never on). */
-export async function getLinks(): Promise<ShortLink[]> {
+interface Mirror {
+  links: ShortLink[];
+  /** Bumped by every create and revoke, in any tab. */
+  rev: number;
+}
+
+async function readMirror(): Promise<Mirror> {
   const raw = await getSetting<unknown>(LINKS_KEY);
-  if (!raw || typeof raw !== 'object' || !Array.isArray((raw as { links?: unknown }).links)) return [];
+  if (!raw || typeof raw !== 'object' || !Array.isArray((raw as { links?: unknown }).links)) return { links: [], rev: 0 };
+  const rev = (raw as { rev?: unknown }).rev;
   const links: ShortLink[] = [];
   for (const entry of (raw as { links: unknown[] }).links) {
     try {
@@ -49,12 +57,41 @@ export async function getLinks(): Promise<ShortLink[]> {
       /* written by another build, or damaged: the next refresh replaces it */
     }
   }
-  return links;
+  return { links, rev: typeof rev === 'number' && Number.isSafeInteger(rev) ? rev : 0 };
 }
 
-async function save(links: ShortLink[]): Promise<void> {
-  await putSetting(LINKS_KEY, { links, checkedAt: Date.now() });
+/** The mirrored links, newest first; empty when there are none (or Pro was never on). */
+export async function getLinks(): Promise<ShortLink[]> {
+  return (await readMirror()).links;
+}
+
+let localQueue: Promise<unknown> = Promise.resolve();
+
+/**
+ * Run a read-and-write of the mirror while holding its lock, so two changes
+ * (in this tab or another) can't both read the old list and lose one.
+ * Without Web Locks, writes in this tab still queue behind each other.
+ */
+function withMirrorLock<T>(task: () => Promise<T>): Promise<T> {
+  if (typeof navigator !== 'undefined' && navigator.locks) {
+    return navigator.locks.request(LINKS_LOCK, task);
+  }
+  const run = localQueue.then(task);
+  localQueue = run.catch(() => undefined);
+  return run;
+}
+
+async function writeMirror(mirror: Mirror): Promise<void> {
+  await putSetting(LINKS_KEY, { links: mirror.links, rev: mirror.rev, checkedAt: Date.now() });
   notify();
+}
+
+/** Apply a create or revoke to the mirror, and mark it so a refresh already under way doesn't undo it. */
+function changeMirror(change: (links: ShortLink[]) => ShortLink[]): Promise<void> {
+  return withMirrorLock(async () => {
+    const mirror = await readMirror();
+    await writeMirror({ links: change(mirror.links), rev: mirror.rev + 1 });
+  });
 }
 
 /** Whether this account can make links now: Pro, and still connected. */
@@ -98,11 +135,6 @@ export async function linksForDrop(scopeId: string, dropId: string): Promise<Sho
 
 // ─── refresh ───
 
-/**
- * Bumped by every create and revoke. A refresh that started before one may
- * have read the list without it, so it doesn't write; it runs again instead.
- */
-let epoch = 0;
 let refreshing: Promise<void> | null = null;
 let again = false;
 
@@ -118,7 +150,10 @@ export function refreshLinks(): Promise<void> {
         again = false;
         const record = await getProRecord();
         if (!record || record.consentLost) return;
-        const started = epoch;
+        // A create or revoke (here or in another tab) that lands while the
+        // list is being read may be missing from it, or still in it: then
+        // the list isn't written, and it's read again.
+        const started = (await readMirror()).rev;
         let links: ShortLink[];
         try {
           links = await listShortLinks();
@@ -126,11 +161,12 @@ export function refreshLinks(): Promise<void> {
           console.debug('[Links] Refresh failed:', err instanceof Error ? err.message : err);
           return;
         }
-        if (epoch !== started) {
-          again = true;
-          continue;
-        }
-        await save(links);
+        const wrote = await withMirrorLock(async () => {
+          if ((await readMirror()).rev !== started) return false;
+          await writeMirror({ links, rev: started });
+          return true;
+        });
+        if (!wrote) again = true;
       } while (again);
     } finally {
       refreshing = null;
@@ -147,9 +183,7 @@ onProChange(() => void refreshLinks());
 /** Create a link (it needs a connection; nothing is queued) and add it to the mirror. */
 export async function createLink(input: NewShortLink): Promise<ShortLink> {
   const link = await createShortLink(input);
-  epoch++;
-  const links = await getLinks();
-  await save([link, ...links.filter(other => other.code !== link.code)]);
+  await changeMirror(links => [link, ...links.filter(other => other.code !== link.code)]);
   return link;
 }
 
@@ -158,8 +192,7 @@ export async function revokeLink(code: string): Promise<void> {
   // Phase 3: OneDrive permissions in the response's `release` list are
   // removed here. URL and text links have none.
   await deleteShortLink(code);
-  epoch++;
-  await save((await getLinks()).filter(link => link.code !== code));
+  await changeMirror(links => links.filter(link => link.code !== code));
 }
 
 /**
@@ -170,7 +203,6 @@ export async function deleteAllLinks(): Promise<void> {
   // Phase 3: each file link is revoked first, so its OneDrive permissions
   // are released; erasing the account retires the rest.
   await deleteMyData();
-  epoch++;
-  await save([]);
+  await changeMirror(() => []);
   await refreshPro();
 }

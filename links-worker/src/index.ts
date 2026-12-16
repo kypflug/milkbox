@@ -87,7 +87,8 @@ function securityTxt(): string {
 /** The landing pages' own files (public/_/), served through the Worker so they get its headers. */
 async function asset(request: Request, env: Env): Promise<Response> {
   const response = await env.ASSETS.fetch(request);
-  if (!response.ok) return page(NOT_FOUND_PAGE, 404);
+  // A 304 is a browser's cached copy still being good, not a missing file.
+  if (!response.ok && response.status !== 304) return page(NOT_FOUND_PAGE, 404);
   return withHeaders(response, { 'X-Content-Type-Options': 'nosniff', 'Cache-Control': 'public, max-age=3600' });
 }
 

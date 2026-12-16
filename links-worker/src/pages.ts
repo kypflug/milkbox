@@ -72,19 +72,43 @@ export const GONE_PAGE = message('This link no longer exists', ['Whoever shared 
 export const EXPIRED_PAGE = message('This link has expired', ['Ask whoever shared it for a new one.']);
 export const DISABLED_PAGE = message('This link has been disabled', ['It broke mb.direct’s rules, so it no longer opens.']);
 
+/** Text that can't be in a bare URL: space, quotes and angle brackets, which usually wrap one. */
+const BARE_URL = /https?:\/\/[^\s<>"']+/g;
+const CLOSERS: Record<string, string> = { ')': '(', ']': '[', '}': '{' };
+
+function count(value: string, char: string): number {
+  return value.split(char).length - 1;
+}
+
 /**
- * Bare URLs in already-escaped text become links. Trailing punctuation stays
- * text, so "see https://example.com." doesn't take the full stop along.
- * The match can't contain a quote (escaped as an entity), so it can't leave
- * the attribute.
+ * Trailing punctuation is the sentence's, not the URL's: "see
+ * https://example.com." doesn't take the full stop along. A closing bracket
+ * stays when it closes one the URL opened, as in
+ * https://en.wikipedia.org/wiki/Function_(mathematics).
  */
-function linkify(escaped: string): string {
-  return escaped.replace(/https?:\/\/[^\s<]+/g, match => {
-    const trail = /[.,!?:)\]]+$/.exec(match)?.[0] ?? '';
-    const url = trail ? match.slice(0, -trail.length) : match;
-    if (!url.replace(/^https?:\/\//, '')) return match;
-    return `<a href="${url}" rel="noopener nofollow ugc">${url}</a>${trail}`;
-  });
+function trimUrl(match: string): string {
+  let url = match;
+  while (url) {
+    const last = url.charAt(url.length - 1);
+    const opener = CLOSERS[last];
+    if (!'.,!?:;'.includes(last) && !(opener && count(url, last) > count(url, opener))) break;
+    url = url.slice(0, -1);
+  }
+  return url;
+}
+
+/** The text, escaped, with its bare URLs as links. Every piece is escaped, the links' addresses too. */
+function linkify(text: string): string {
+  let out = '';
+  let from = 0;
+  for (const match of text.matchAll(BARE_URL)) {
+    const url = trimUrl(match[0]);
+    if (!url.replace(/^https?:\/\//, '')) continue;
+    const at = match.index ?? 0;
+    out += `${escapeHtml(text.slice(from, at))}<a href="${escapeHtml(url)}" rel="noopener nofollow ugc">${escapeHtml(url)}</a>`;
+    from = at + url.length;
+  }
+  return out + escapeHtml(text.slice(from));
 }
 
 function clip(value: string, max: number): string {
@@ -100,7 +124,7 @@ export function textPage(text: string): string {
     title,
     description,
     script: true,
-    body: `<div class="lp-text" id="lp-text">${linkify(escapeHtml(text))}</div>
+    body: `<div class="lp-text" id="lp-text">${linkify(text)}</div>
 <div class="lp-actions"><button class="lp-button" type="button" data-copy="lp-text" hidden>Copy</button></div>`,
   });
 }

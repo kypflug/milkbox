@@ -204,9 +204,20 @@ export async function revokeCode(id: string): Promise<void> {
 const LINK_CODE = /^[a-z0-9-]{3,32}$/;
 const DROP_ID = /^[0-7][0-9A-HJKMNP-TV-Z]{25}$/;
 const SCOPE_ID = /^(?:private|chat:[0-7][0-9A-HJKMNP-TV-Z]{25})$/;
-const LINKS_CURSOR = /^\d{1,16}\.[a-z0-9-]{3,32}$/;
-/** Pages of 500: more than this many is a service gone wrong, not a list. */
-const MAX_LINK_PAGES = 50;
+const LINKS_CURSOR = /^(\d{1,16})\.([a-z0-9-]{3,32})$/;
+
+/**
+ * Whether cursor `next` comes after `before` in the list's order (newest
+ * first by createdAt, then code), so paging always moves on and can't loop.
+ */
+function cursorMovesOn(next: string, before: string | null): boolean {
+  const to = LINKS_CURSOR.exec(next);
+  if (!to) return false;
+  if (before === null) return true;
+  const from = LINKS_CURSOR.exec(before)!;
+  const [toAt, fromAt] = [Number(to[1]), Number(from[1])];
+  return toAt < fromAt || (toAt === fromAt && to[2] < from[2]);
+}
 
 export type ShortLinkKind = 'url' | 'text' | 'file';
 
@@ -282,16 +293,18 @@ export function validateShortLink(value: unknown): ShortLink {
 export async function listShortLinks(): Promise<ShortLink[]> {
   const links: ShortLink[] = [];
   let before: string | null = null;
-  for (let pages = 0; pages < MAX_LINK_PAGES; pages++) {
+  // No page limit: an account has no cap on how many links it keeps. Each
+  // cursor must be older than the last, and a page must hold links, so a
+  // service gone wrong can't keep this looping.
+  for (;;) {
     const value = await linksFetch(`/api/links${before ? `?before=${encodeURIComponent(before)}` : ''}`);
     if (!isRecord(value) || !Array.isArray(value.links)) fail('link list');
     links.push(...value.links.map(validateShortLink));
     const next = value.next;
     if (next === null || next === undefined) return links;
-    if (typeof next !== 'string' || !LINKS_CURSOR.test(next) || next === before) fail('link list');
+    if (typeof next !== 'string' || value.links.length === 0 || !cursorMovesOn(next, before)) fail('link list');
     before = next;
   }
-  fail('link list');
 }
 
 export interface NewShortLink {
