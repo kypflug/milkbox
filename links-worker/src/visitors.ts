@@ -9,7 +9,8 @@
  *
  * Two cookies, both HMAC-signed with SESSION_KEY, each under its own purpose
  * so neither passes for the other:
- * - `mb_a`, for one sign-in: its state, nonce and where to go after. Ten
+ * - `mb_a`, for one sign-in: its state, nonce, where to go after, and
+ *   whether it's the owner's (so a retry asks for the same). Ten
  *   minutes, sent only to /auth/callback. SameSite=None, because Microsoft's
  *   page posts it there from another site.
  * - `mb_s`, the session: the address and any account id. Twelve hours,
@@ -150,9 +151,10 @@ function seeOther(location: string, cookies: string[] = []): Response {
 export async function startSignIn(request: Request, env: Env): Promise<Response> {
   const url = new URL(request.url);
   const next = safeNext(url.searchParams.get('next'));
+  const owner = url.searchParams.get('owner') === '1';
   const state = randomToken();
   const nonce = randomToken();
-  const sealed = await seal(env, 'auth', { state, nonce, next, exp: Math.floor(Date.now() / 1000) + AUTH_S });
+  const sealed = await seal(env, 'auth', { state, nonce, next, owner, exp: Math.floor(Date.now() / 1000) + AUTH_S });
   const authorize = new URL(AUTHORIZE_URL);
   authorize.search = new URLSearchParams({
     client_id: env.VISITOR_CLIENT_ID,
@@ -162,7 +164,7 @@ export async function startSignIn(request: Request, env: Env): Promise<Response>
     // `email` without `profile`, so the consent screen asks people for no
     // more than their address. Microsoft then leaves out the account id,
     // which only a link's owner needs.
-    scope: url.searchParams.get('owner') === '1' ? 'openid profile email' : 'openid email',
+    scope: owner ? 'openid profile email' : 'openid email',
     state,
     nonce,
     ...(url.searchParams.get('switch') === '1' ? { prompt: 'select_account' } : {}),
@@ -174,8 +176,8 @@ export async function startSignIn(request: Request, env: Env): Promise<Response>
 
 const CLEAR_AUTH = setCookie(AUTH_COOKIE, '', `${AUTH_ATTRS}; Max-Age=0`);
 
-function failed(next: string, reason: string, status = 400): Response {
-  const response = page(signInErrorPage(next, reason), status);
+function failed(retry: { next: string; owner?: boolean }, reason: string, status = 400): Response {
+  const response = page(signInErrorPage(retry.next, reason, retry.owner), status);
   response.headers.append('Set-Cookie', CLEAR_AUTH);
   return response;
 }
@@ -188,28 +190,29 @@ function failed(next: string, reason: string, status = 400): Response {
  */
 export async function finishSignIn(request: Request, env: Env): Promise<Response> {
   const type = request.headers.get('Content-Type') ?? '';
-  if (!type.toLowerCase().startsWith('application/x-www-form-urlencoded')) return failed('/', 'form');
+  if (!type.toLowerCase().startsWith('application/x-www-form-urlencoded')) return failed({ next: '/' }, 'form');
   let form: URLSearchParams;
   try {
     form = new URLSearchParams(await readBodyText(request, CALLBACK_BODY_MAX));
   } catch (err) {
-    if (err instanceof HttpError) return failed('/', 'form', err.status);
+    if (err instanceof HttpError) return failed({ next: '/' }, 'form', err.status);
     throw err;
   }
   const auth = await unseal(env, 'auth', readCookie(request, AUTH_COOKIE));
   const next = safeNext(typeof auth?.next === 'string' ? auth.next : null);
+  const retry = { next, owner: auth?.owner === true };
   // No sign-in of this browser's, or one that took too long: start again.
-  if (!auth || typeof auth.state !== 'string' || typeof auth.nonce !== 'string') return failed(next, 'expired');
-  if (form.get('state') !== auth.state) return failed(next, 'state');
+  if (!auth || typeof auth.state !== 'string' || typeof auth.nonce !== 'string') return failed(retry, 'expired');
+  if (form.get('state') !== auth.state) return failed(retry, 'state');
   const error = form.get('error');
-  if (error !== null) return failed(next, /^[a-z_]{1,40}$/.test(error) ? `microsoft-${error}` : 'microsoft');
+  if (error !== null) return failed(retry, /^[a-z_]{1,40}$/.test(error) ? `microsoft-${error}` : 'microsoft');
   const token = form.get('id_token');
-  if (!token || token.length > 16_384) return failed(next, 'no-token');
+  if (!token || token.length > 16_384) return failed(retry, 'no-token');
   let visitor: Visitor;
   try {
     visitor = await verifyVisitorToken(token, env, auth.nonce);
   } catch (err) {
-    if (err instanceof HttpError && err.status === 401) return failed(next, 'token');
+    if (err instanceof HttpError && err.status === 401) return failed(retry, 'token');
     throw err;
   }
   const session = await seal(env, 'session', {

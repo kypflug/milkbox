@@ -169,8 +169,9 @@ Milkbox users. They sign in to a **second, minimal app registration**,
   because a second consent screen was open in the same browser, and the
   retry worked. `/auth/callback` answers any `error` with "Microsoft
   couldn't finish signing you in" and Try again, which restarts
-  `/auth/start` with the same `next`. Nothing is logged, so the page shows a
-  short code for what failed (`microsoft-server_error`, `state`, `token`).
+  `/auth/start` with the same `next` (and `owner`). Nothing is logged, so
+  the page shows a short code for what failed (`microsoft-server_error`,
+  `state`, `token`).
 - Session cookie `mb_s`: HMAC-signed `{email, oid, exp}` (`oid` may be
   null), 12 hours,
   `HttpOnly; Secure; SameSite=Lax; Path=/`, scoped to the short domain only.

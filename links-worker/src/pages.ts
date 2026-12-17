@@ -128,8 +128,8 @@ ${oid === null ? `<p class="lp-note">Did you make this link? <a href="/auth/star
  * browser's. `reason` is a short fixed code saying which, since nothing is
  * logged: whoever reports the page can read it out.
  */
-export function signInErrorPage(next: string, reason: string): string {
-  const retry = next === '/' ? '' : `<div class="lp-actions"><a class="lp-button" href="/auth/start?next=${escapeHtml(next)}">Try again</a></div>`;
+export function signInErrorPage(next: string, reason: string, owner = false): string {
+  const retry = next === '/' ? '' : `<div class="lp-actions"><a class="lp-button" href="/auth/start?next=${escapeHtml(next)}${owner ? '&amp;owner=1' : ''}">Try again</a></div>`;
   return shell({
     title: 'Sign-in didn’t finish · mb.direct',
     body: `<h1 class="lp-title">Microsoft couldn’t finish signing you in</h1>
