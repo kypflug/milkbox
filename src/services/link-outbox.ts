@@ -6,22 +6,28 @@
  *                 address or text
  *   member-files  the user removed someone from a chat they host: that
  *                 member's files lose their "anyone" links
+ *   end-links     the user left or deleted a chat: the links they had in it
+ *                 are revoked, even if they've joined it again by then
  *
  * Nothing else needs to be queued. A link whose drop is gone is found by
  * comparing the two, whenever that happened, and a OneDrive permission a
  * revoke couldn't remove waits on mb.direct's own list (link-sharing.ts).
  *
- * As in registry-outbox.ts, each is a settings row of its own, so two tabs
- * can't lose each other's, and an edit replaces the one before it.
+ * Each is stored before, or with, what makes it owed, so closing the app at
+ * any point loses none. As in registry-outbox.ts, each is a settings row of
+ * its own, so two tabs can't lose each other's, and an edit replaces the one
+ * before it.
  */
 
-import { getSettingsByPrefix, patchSetting, putSetting, updateSettings } from './db';
+import { getSettingsByPrefix, patchSetting, putSetting, updateScopeSetting, updateSettings } from './db';
 import { isValidUlid } from './validate-drop';
 
 const PREFIX = 'milkbox:link-op:';
 /** As validate-drop.ts. */
 const MAX_TEXT = 65_536;
 const MAX_ID = 64;
+/** As links-api.ts. */
+const LINK_CODE = /^[a-z0-9-]{3,32}$/;
 
 interface LinkOpBase {
   /** Names this queueing of it: an edit queued over it since is another one. */
@@ -31,18 +37,42 @@ interface LinkOpBase {
   nextAt: number;
 }
 
+/** Which link, for good: a custom name made again is a later one. */
+export interface LinkKey {
+  code: string;
+  createdAt: number;
+}
+
 export type NewLinkOp =
   | { op: 'edit'; scopeId: string; dropId: string; kind: 'url' | 'text'; value: string }
-  | { op: 'member-files'; chatId: string; memberId: string };
+  /** `removed`: whether they're known to be out of the chat. It's queued before that's asked of OneDrive. */
+  | { op: 'member-files'; chatId: string; memberId: string; removed: boolean }
+  | { op: 'end-links'; scopeId: string; links: LinkKey[] };
 
 export type LinkOp = LinkOpBase & NewLinkOp;
 
 function keyOf(op: NewLinkOp): string {
-  return op.op === 'edit' ? `${PREFIX}edit:${op.scopeId}/${op.dropId}` : `${PREFIX}member-files:${op.chatId}/${op.memberId}`;
+  switch (op.op) {
+    case 'edit':
+      return `${PREFIX}edit:${op.scopeId}/${op.dropId}`;
+    case 'member-files':
+      return `${PREFIX}member-files:${op.chatId}/${op.memberId}`;
+    case 'end-links':
+      return `${PREFIX}end-links:${op.scopeId}`;
+  }
 }
 
 function counter(value: unknown): value is number {
   return typeof value === 'number' && Number.isSafeInteger(value) && value >= 0;
+}
+
+function isScopeId(value: unknown): value is string {
+  return value === 'private' || (typeof value === 'string' && value.startsWith('chat:') && isValidUlid(value.slice(5)));
+}
+
+function isLinkKey(value: unknown): value is LinkKey {
+  const { code, createdAt } = (value ?? {}) as Partial<Record<keyof LinkKey, unknown>>;
+  return typeof code === 'string' && LINK_CODE.test(code) && counter(createdAt);
 }
 
 /** Strict, as every stored row is: a damaged one is dropped, not acted on. */
@@ -53,16 +83,20 @@ function validateLinkOp(raw: unknown): LinkOp | null {
   const base = { enqueuedAt, attempts, nextAt };
   if (op === 'edit') {
     const { scopeId, dropId, kind, value } = rest;
-    if (typeof scopeId !== 'string') return null;
-    if (scopeId !== 'private' && !(scopeId.startsWith('chat:') && isValidUlid(scopeId.slice(5)))) return null;
-    if (!isValidUlid(dropId) || (kind !== 'url' && kind !== 'text')) return null;
+    if (!isScopeId(scopeId) || !isValidUlid(dropId) || (kind !== 'url' && kind !== 'text')) return null;
     if (typeof value !== 'string' || !value || value.length > MAX_TEXT) return null;
     return { ...base, op, scopeId, dropId, kind, value };
   }
   if (op === 'member-files') {
-    const { chatId, memberId } = rest;
+    const { chatId, memberId, removed } = rest;
     if (!isValidUlid(chatId) || typeof memberId !== 'string' || !memberId || memberId.length > MAX_ID) return null;
-    return { ...base, op, chatId, memberId };
+    if (typeof removed !== 'boolean') return null;
+    return { ...base, op, chatId, memberId, removed };
+  }
+  if (op === 'end-links') {
+    const { scopeId, links } = rest;
+    if (!isScopeId(scopeId) || !Array.isArray(links) || !links.every(isLinkKey)) return null;
+    return { ...base, op, scopeId, links: links.map(({ code, createdAt }) => ({ code, createdAt })) };
   }
   return null;
 }
@@ -80,8 +114,42 @@ export async function getLinkOps(): Promise<LinkOp[]> {
   return ops.sort((a, b) => a.enqueuedAt - b.enqueuedAt);
 }
 
-export function queueLinkOp(op: NewLinkOp): Promise<void> {
-  return putSetting(keyOf(op), { ...op, enqueuedAt: Date.now(), attempts: 0, nextAt: 0 });
+/** An op as the settings row that queues it, for a transaction that also writes what makes it owed. */
+export function linkOpRow(op: NewLinkOp, nextAt = 0): [string, unknown] {
+  return [keyOf(op), { ...op, enqueuedAt: Date.now(), attempts: 0, nextAt }];
+}
+
+/** Queue an op, to be left alone until `nextAt` if that's given. */
+export function queueLinkOp(op: NewLinkOp, nextAt = 0): Promise<void> {
+  return putSetting(...linkOpRow(op, nextAt));
+}
+
+/**
+ * Queue the end of `links`, the user's in a chat, with any still queued from
+ * an earlier stay. With `stay`, only while the chat here is still in it,
+ * checked in the same transaction: `links` was read before that, so none of
+ * them can be from a later stay. Resolves false, queuing nothing, if not.
+ */
+export async function queueEndLinks(
+  scopeId: string,
+  links: LinkKey[],
+  nextAt: number,
+  stay?: { generation: string | undefined },
+): Promise<boolean> {
+  const [key] = linkOpRow({ op: 'end-links', scopeId, links });
+  let queued = false;
+  const add = (raw: unknown): unknown => {
+    const current = validateLinkOp(raw);
+    const all = new Map<string, LinkKey>();
+    for (const { code, createdAt } of [...(current?.op === 'end-links' ? current.links : []), ...links]) {
+      all.set(`${code}/${createdAt}`, { code, createdAt });
+    }
+    queued = true;
+    return linkOpRow({ op: 'end-links', scopeId, links: [...all.values()] }, nextAt)[1];
+  };
+  if (stay) await updateScopeSetting<unknown>({ scopeId, generation: stay.generation }, key, add);
+  else await patchSetting<unknown>(key, add);
+  return queued;
 }
 
 /** Change the row an op was read from, unless it's been queued over since. */

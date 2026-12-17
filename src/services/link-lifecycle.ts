@@ -21,12 +21,12 @@
  * Like links.ts, this asks mb.direct for nothing unless Pro was turned on.
  */
 
-import { hasHostedChat, hasJoinedPointer } from './chats';
+import { directGrant, hasHostedChat, hasJoinedPointer, listChatDrops, listChatPermissions } from './chats';
 import { getChat, getOutbox, getScopeDropIds, getScopeDrops } from './db';
-import { appFolderCreatedAt, GraphHttpError, hasDropJson, isThrottleError, readDropJson, readFeedCTag } from './graph';
-import { deferLinkOp, finishLinkOp, getLinkOps, queueLinkOp, type LinkOp } from './link-outbox';
+import { appFolderCreatedAt, GraphHttpError, hasDropJson, isGoneError, isThrottleError, readDropJson, readFeedCTag } from './graph';
+import { deferLinkOp, finishLinkOp, getLinkOps, linkOpRow, queueEndLinks, type LinkOp } from './link-outbox';
 import { removeAnyoneLinks } from './link-sharing';
-import { changeLinkContent, getLinks, isLive, linksForDrop, listedSince, onLinksChange, refreshLinks, revokeLink, sameLink } from './links';
+import { changeLinkContent, getLinks, isLive, linksForDrop, listedSince, onLinksChange, refreshLinks, revokeLink } from './links';
 import { LinksHttpError, shortUrlLabel, type ShortLink } from './links-api';
 import { getProRecord } from './pro';
 import * as coordinator from './sync-coordinator';
@@ -57,6 +57,7 @@ const LEAVE_WAIT_MS = 20_000;
 
 type EditOp = Extract<LinkOp, { op: 'edit' }>;
 type MemberFilesOp = Extract<LinkOp, { op: 'member-files' }>;
+type EndLinksOp = Extract<LinkOp, { op: 'end-links' }>;
 
 // ─── when ───
 
@@ -120,23 +121,28 @@ export function startLinkLifecycle(): void {
 
 // ─── what's queued ───
 
-/** The user's edit of a drop is queued (sync-coordinator's enqueueEdit): its links are to have what it says. */
-export async function noteDropEdited(scopeId: string, meta: DropMeta): Promise<void> {
+/**
+ * What the user's edit of a drop asks for its links: that they have what it
+ * says. The rows to store with the edit itself (sync-coordinator's
+ * enqueueEdit), so that neither is ever there without the other.
+ */
+export async function editFollowUp(scopeId: string, meta: DropMeta): Promise<Array<[string, unknown]>> {
   const kind = meta.kind === 'link' ? 'url' : meta.kind;
-  if (kind !== 'url' && kind !== 'text') return;
+  if (kind !== 'url' && kind !== 'text') return [];
   const value = kind === 'url' ? meta.url : meta.text;
-  if (!value || !(await getProRecord())?.status.pro) return;
-  await queueLinkOp({ op: 'edit', scopeId, dropId: meta.id, kind, value });
-  schedule();
+  if (!value || !(await getProRecord())?.status.pro) return [];
+  return [linkOpRow({ op: 'edit', scopeId, dropId: meta.id, kind, value })];
 }
 
-/** The user removed someone from a chat they host. Never throws: they're removed, whatever becomes of this. */
-export async function noteMemberRemoved(chatId: string, memberId: string): Promise<void> {
-  try {
-    await queueLinkOp({ op: 'member-files', chatId, memberId });
-    schedule(0);
-  } catch (err) {
-    console.debug('[Links] Could not queue a removed member’s files:', err instanceof Error ? err.message : err);
+/** Do what an op asks. Resolves false to leave it queued for the next look. */
+function settle(op: LinkOp): Promise<boolean> {
+  switch (op.op) {
+    case 'edit':
+      return sendEdit(op);
+    case 'member-files':
+      return clearMemberFiles(op);
+    case 'end-links':
+      return endOwed(op);
   }
 }
 
@@ -148,8 +154,7 @@ async function settleOps(): Promise<void> {
       continue;
     }
     try {
-      const done = op.op === 'edit' ? await sendEdit(op) : await clearMemberFiles(op);
-      if (done) await finishLinkOp(op);
+      if (await settle(op)) await finishLinkOp(op);
     } catch (err) {
       coordinator.noteThrottle(err);
       const asked = err instanceof GraphHttpError && isThrottleError(err) ? (err.retryAfterSeconds ?? 0) * 1000 : 0;
@@ -165,9 +170,10 @@ async function settleOps(): Promise<void> {
 /**
  * Give a drop's links what the user's edit says, if that edit is what
  * OneDrive holds now. If it isn't, it was refused or discarded, or the drop
- * has been edited since, and whoever did that sends theirs. Resolves false
- * to wait: for the edit to be sent, for Pro to be reconnected, or for a list
- * newer than the edit to say whether the drop has links at all.
+ * has been edited since, and whoever did that sends theirs. Which links it
+ * has comes from a list newer than the edit: an older one may lack a link
+ * made on another device. Resolves false to wait for the edit to be sent,
+ * for Pro to be reconnected, or for a connection.
  */
 async function sendEdit(op: EditOp): Promise<boolean> {
   const record = await getProRecord();
@@ -175,8 +181,13 @@ async function sendEdit(op: EditOp): Promise<boolean> {
   if (!record?.status.pro) return true;
   if (record.consentLost) return false;
   if ((await getOutbox()).some(queued => queued.id === op.dropId)) return false;
+  if (!listedSince(op.enqueuedAt)) {
+    if (!navigator.onLine) return false;
+    await refreshLinks();
+    if (!listedSince(op.enqueuedAt)) throw new Error('No list of links from after the edit yet');
+  }
   const links = (await linksForDrop(op.scopeId, op.dropId)).filter(link => isLive(link) && link.kind === op.kind);
-  if (!links.length) return listedSince(op.enqueuedAt);
+  if (!links.length) return true;
   const scope = await coordinator.resolveScope(op.scopeId);
   if (!scope) return true;
   const raw = await readDropJson(scope, op.dropId);
@@ -187,20 +198,17 @@ async function sendEdit(op: EditOp): Promise<boolean> {
 }
 
 async function sendTo(link: ShortLink, op: EditOp): Promise<void> {
-  const content = op.kind === 'url' ? { url: op.value } : { text: op.value };
   try {
-    try {
-      await changeLinkContent(link, content);
-    } catch (err) {
-      if (!(err instanceof LinksHttpError && err.code === 'link-changed')) throw err;
-      // Who can open it was changed on another device, say: on top of that, then.
-      await refreshLinks();
-      const now = (await linksForDrop(op.scopeId, op.dropId)).find(other => sameLink(other, link));
-      if (now) await changeLinkContent(now, content);
-    }
+    await changeLinkContent(link, op.kind === 'url' ? { url: op.value } : { text: op.value });
   } catch (err) {
     if (!(err instanceof LinksHttpError)) throw err;
     switch (err.code) {
+      // Changed on another device: who can open it, or what it holds, for an
+      // edit newer than this one. So the op stays, and starts over from what
+      // OneDrive holds by then.
+      case 'link-changed':
+        await refreshLinks();
+        throw err;
       // It can't be changed any more, and the next refresh shows why.
       case 'not-found':
       case 'link-disabled':
@@ -223,14 +231,49 @@ async function sendTo(link: ShortLink, op: EditOp): Promise<void> {
   }
 }
 
-/** Take the "anyone" links off a removed member's files. Starting over after a failure finds the ones done already bare. */
+/**
+ * Take the "anyone" links off a removed member's files, found in OneDrive as
+ * well as here: they may have sent one since this device last synced, and
+ * once they're out they can't send another. Starting over after a failure
+ * finds the ones done already bare.
+ */
 async function clearMemberFiles(op: MemberFilesOp): Promise<boolean> {
   const chat = await getChat(op.chatId);
   // Deleted since, and the files with it.
   if (!chat || chat.role !== 'host') return true;
   const scopeId = `chat:${op.chatId}`;
-  for (const { meta } of await getScopeDrops(scopeId)) {
-    if (meta.author?.id === op.memberId && meta.file) await removeAnyoneLinks(scopeId, meta.file.path);
+  const scope = await coordinator.resolveScope(scopeId);
+  if (scope?.kind !== 'chat') return true;
+  try {
+    // The removal never said whether it went through. If they still have their grant, it didn't.
+    if (!op.removed && directGrant(await listChatPermissions(chat), op.memberId)) return true;
+    const held = await getScopeDrops(scopeId);
+    const { upserts } = await listChatDrops(scope, new Map(held.map(drop => [drop.meta.id, drop.eTag])));
+    const paths = new Set<string>();
+    // Theirs by either version of a drop: anyone in the chat could have rewritten it.
+    for (const { meta } of [...held, ...upserts]) if (meta.author?.id === op.memberId && meta.file) paths.add(meta.file.path);
+    for (const path of paths) await removeAnyoneLinks(scopeId, path);
+  } catch (err) {
+    // Deleted in OneDrive. One drop going while it was read isn't that.
+    if (isGoneError(err) && !(await hasHostedChat(op.chatId))) return true;
+    throw err;
+  }
+  return true;
+}
+
+/** Revoke the links the user had in a chat they've left or deleted: those ones, and none made since they came back. */
+async function endOwed(op: EndLinksOp): Promise<boolean> {
+  const record = await getProRecord();
+  if (!record) return true;
+  if (record.consentLost || !navigator.onLine) return false;
+  for (const link of op.links) {
+    try {
+      // Again, after a failure, for any that were: that does no harm.
+      await revokeLink(link);
+    } catch (err) {
+      // Erased since ("Delete all my links"): as good as revoked.
+      if (!(err instanceof LinksHttpError && err.code === 'not-found')) throw err;
+    }
   }
   return true;
 }
@@ -334,15 +377,30 @@ export async function countLinksIn(scopeId: string): Promise<number> {
 /**
  * Revoke the user's links to a chat's drops: before leaving it, while a
  * guest can still remove the OneDrive sharing behind them, or after deleting
- * it. Never throws, and stops waiting after a while: leaving mustn't depend
- * on it. What's left is found later, as links to a chat that's gone.
+ * it. Which links is stored first, so they end even if that can't happen now
+ * and the chat is joined again before it can. With `stay`, the one the
+ * user's screen was drawn for, nothing is done if the chat here isn't in it
+ * any more: a later stay's links aren't this leave's to end.
+ *
+ * Throws only if that can't be stored, with nothing revoked. It stops
+ * waiting after a while: leaving mustn't depend on mb.direct.
  */
-export async function endLinksIn(scopeId: string): Promise<void> {
+export async function endLinksIn(scopeId: string, stay?: { generation: string | undefined }): Promise<void> {
+  /** Until this is done waiting, the queue leaves them to it. */
+  const owe = async () => {
+    const links = (await getLinks()).filter(link => link.scopeId === scopeId);
+    return !links.length || (await queueEndLinks(scopeId, links, Date.now() + LEAVE_WAIT_MS, stay));
+  };
+  if (!(await owe())) return;
   const work = (async () => {
     const record = await getProRecord();
     if (!record || record.consentLost || !navigator.onLine) return;
+    // With any made on another device since the last list.
     await refreshLinks();
-    for (const link of await getLinks()) if (link.scopeId === scopeId) await revokeLink(link);
+    if (!(await owe())) return;
+    for (const op of await getLinkOps()) {
+      if (op.op === 'end-links' && op.scopeId === scopeId && (await endOwed(op))) await finishLinkOp(op);
+    }
   })().catch(err => console.debug('[Links] Could not end a chat’s links yet:', err instanceof Error ? err.message : err));
   await Promise.race([work, new Promise(resolve => setTimeout(resolve, LEAVE_WAIT_MS))]);
 }

@@ -381,6 +381,11 @@ export async function listChatPermissions(chat: { driveId: string; itemId: strin
   }).filter(p => p.id);
 }
 
+/** A member's own grant on the chat: deleting it removes them. Undefined when they have none, or only a link's. */
+export function directGrant(permissions: ChatPermission[], memberId: string): ChatPermission | undefined {
+  return permissions.find(permission => !permission.isLink && permission.granteeIds.includes(memberId));
+}
+
 export async function deleteChatPermission(chat: { driveId: string; itemId: string }, permissionId: string): Promise<void> {
   try {
     await graphFetch(`${GRAPH_BASE}/drives/${chat.driveId}/items/${chat.itemId}/permissions/${permissionId}`, {

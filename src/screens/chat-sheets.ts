@@ -11,7 +11,7 @@ import { iconClose } from '../components/icons';
 import * as coordinator from '../services/sync-coordinator';
 import { encodeShareUrl } from '../services/chats';
 import { GraphHttpError } from '../services/graph';
-import { countLinksIn, endLinksIn, noteMemberRemoved } from '../services/link-lifecycle';
+import { countLinksIn, endLinksIn } from '../services/link-lifecycle';
 
 export interface ModalHandle {
   el: HTMLElement;
@@ -288,7 +288,6 @@ export async function showManageSheet(
       if (!confirm(`Remove ${memberName}? They lose access, but keep anything they already downloaded.`)) return;
       try {
         await coordinator.removeMember(chatId, memberId);
-        await noteMemberRemoved(chatId, memberId);
         showToast(`${memberName} removed`);
         removeBtn.closest('.chat-member-row')?.remove();
       } catch (err) {
@@ -316,7 +315,8 @@ export async function showManageSheet(
       modal.close();
       try {
         await coordinator.deleteChatHosted(chatId);
-        void endLinksIn(`chat:${chatId}`);
+        // If this fails, they're found later, as links to a chat that's gone.
+        void endLinksIn(`chat:${chatId}`).catch(err => console.debug('[Links] Could not queue a deleted chat’s links:', err));
         showToast('Chat deleted');
         opts.onGoneFromList?.();
       } catch (err) {
@@ -330,7 +330,8 @@ export async function showManageSheet(
       try {
         // First: the OneDrive sharing behind them can only be removed from inside.
         if (ending) showToast('Ending your short links…');
-        await endLinksIn(`chat:${chatId}`);
+        // Only this stay's: if the chat was joined again since, leaveChat says so.
+        await endLinksIn(`chat:${chatId}`, { generation: chat.generation });
         if (await coordinator.leaveChat(chatId, { generation: chat.generation })) {
           showToast(`You left ${chat.name}`);
           opts.onGoneFromList?.();

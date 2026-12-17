@@ -34,7 +34,7 @@ import { getAccountId } from '../services/auth';
 import { showToast } from '../components/toast';
 import { putShareInbox } from '../services/share-inbox';
 import { iconArrowDown, iconBottle, iconChevronDown, iconClose } from '../components/icons';
-import { noteDropEdited } from '../services/link-lifecycle';
+import { editFollowUp } from '../services/link-lifecycle';
 import { dropKey, getLinkState, linksForDrop, isLive, onLinksChange } from '../services/links';
 import { onProChange } from '../services/pro';
 import { showLinkSheet } from './link-sheet';
@@ -1178,7 +1178,8 @@ export async function renderFeed(
       // card as stored.
       saveBtn.disabled = true;
       try {
-        await coordinator.enqueueEdit(scope, meta);
+        // Its short links follow, once it's in OneDrive.
+        await coordinator.enqueueEdit(scope, meta, await editFollowUp(scopeId, meta));
       } catch (err) {
         saveBtn.disabled = false;
         if (err instanceof db.StaleStoreError) {
@@ -1189,8 +1190,6 @@ export async function renderFeed(
         }
         return;
       }
-      // Its short links follow, once it's in OneDrive.
-      void noteDropEdited(scopeId, meta).catch(err => console.debug('[Links] Could not queue an edit for its links:', err));
       closeEditor();
       void refresh();
     });
