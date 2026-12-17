@@ -593,12 +593,13 @@ link. Creates are capped at 200 per account per day.
     refreshes whenever the Pro record does: launch, focus and opening
     Settings.
 - `src/services/link-outbox.ts` (new), modelled on `registry-outbox.ts`:
-  the three follow-ups that must not be lost to a reload or a dropped
-  connection: "give this drop's links what the user's edit says", "take the
-  anyone links off a removed member's files", and "end the links I had in
-  this chat". Each is stored before, or in the same transaction as, what
-  makes it owed: an edit's with the edit, a removal's before the member's
-  grant is deleted, a leave's before the chat goes.
+  the follow-ups that must not be lost to a reload or a dropped connection:
+  "give this drop's links what the user's edit says", "take the anyone links
+  off the files of whoever this removal, or this reset of the invite link,
+  cut off", and "end the links I had in this chat". Each is stored before, or
+  in the same transaction as, what makes it owed: an edit's with the edit, a
+  removal's or a reset's before the grant or link is deleted, a leave's
+  before the chat goes.
 - `src/services/link-lifecycle.ts` (new): keeps links in step with their
   drops, once things settle after a sync, a chat change or a links refresh,
   in one tab at a time.
@@ -682,6 +683,7 @@ on a file needs the file to be in your own OneDrive.
 | Admin takedown | `disabled_at` set; the page says "This link has been disabled". The owner sees it, with the reason, in Your links, and can still revoke it. There's no undo in Milkbox: "Undoing a takedown", below. |
 | Chat left | The question says your links there will stop working. They're revoked, and a guest's client removes their OneDrive permissions, **before** giving up access, since afterwards it can't. Leaving doesn't wait more than 20 seconds for that, or fail with it: which links are owed is stored first, so the rest end later, even if the chat is joined again before then. Those are the links this device knew of when it left. It's only ever the stay the question was asked about: if another tab left and joined again meanwhile, nothing is revoked. |
 | Guest removed by the host | The guest can no longer reach those files, so the host's client, when it removes a member, also deletes the anonymous `view` and `embed` permissions on that member's file drops (it knows their author), whoever made them. It finds those drops in OneDrive as well as on the device, since the member may have sent one after the last sync. If the app closes before hearing whether the member was removed, it asks OneDrive whether they still have their grant, and does this only if they don't. It leaves invites, and what a file inherits from the chat. This needs no Pro. The guest's client deletes the Worker rows when it next finds the chat gone. |
+| Invite link reset by the host | That's how a member is removed when OneDrive has no grant for them alone. The host's client asks OneDrive who can still open the chat, and does the same as for a removal to the file drops of everyone else. Members with a grant of their own, and any who have joined with the new link by then, keep theirs. Someone who joins again later may have to make a file's link again: its `mb.direct` address can outlive the sharing behind it. The question before the reset says that these links stop. |
 | Chat deleted | The folder's deletion takes every OneDrive permission inside it with it; the Worker rows go as for a drop delete. |
 
 **Undoing a takedown** is done by hand, in D1 (with the setup token; see

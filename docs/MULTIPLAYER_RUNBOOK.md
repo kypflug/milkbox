@@ -60,6 +60,7 @@ Join
 - [ ] GUEST on desktop opens the link signed-out → **one** Microsoft screen (sign-in with the OneDrive consent folded in via extraScopesToConsent, disclosed on the invited sign-in sheet first) → join resumes automatically with no interstitial afterwards. Cancelling that screen returns to the invited sign-in sheet. (The silent auto-redirect recovery path deliberately stays base-tier — it never shows the disclosure — and uses the interstitial as before.)
 - [ ] Join while offline shows the offline copy and completes on next launch.
 - [ ] A rotated/dead link shows "This invite link doesn't work anymore."
+- [ ] Resetting the invite link takes the "anyone" view links off files sent by a guest who lost access with it, and leaves them on files from a guest who still has access, and on HOST's own.
 - [ ] HOST opens their **own** invite link on a second device → registers as host (no self-member file, host affordances present).
 - [ ] GUEST's **second device** shows the joined chat without re-joining (roaming pointer), after sign-in + one sync.
 - [ ] A chat created or joined while the **other device's app was already running** appears there without a restart: on the next foreground resume, or within one poll tick (~45 s) if it stays foregrounded (registry cTag probe each tick) — and it already has drops and a member roster, not an empty row.

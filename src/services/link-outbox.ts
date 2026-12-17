@@ -6,6 +6,8 @@
  *                 address or text
  *   member-files  the user removed someone from a chat they host: that
  *                 member's files lose their "anyone" links
+ *   reset-files   the user reset a chat's invite link: the same for the files
+ *                 of everyone that left without access
  *   end-links     the user left or deleted a chat: the links they had in it
  *                 are revoked, even if they've joined it again by then
  *
@@ -26,6 +28,8 @@ const PREFIX = 'milkbox:link-op:';
 /** As validate-drop.ts. */
 const MAX_TEXT = 65_536;
 const MAX_ID = 64;
+/** A OneDrive permission's, as registry-outbox.ts has for its ids. */
+const MAX_PERMISSION_ID = 256;
 /** As links-api.ts. */
 const LINK_CODE = /^[a-z0-9-]{3,32}$/;
 
@@ -47,6 +51,8 @@ export type NewLinkOp =
   | { op: 'edit'; scopeId: string; dropId: string; kind: 'url' | 'text'; value: string }
   /** `removed`: whether they're known to be out of the chat. It's queued before that's asked of OneDrive. */
   | { op: 'member-files'; chatId: string; memberId: string; removed: boolean }
+  /** `links`: the chat's link permissions before the reset. `reset`: whether they're known to be gone, as `removed`. */
+  | { op: 'reset-files'; chatId: string; links: string[]; reset: boolean }
   | { op: 'end-links'; scopeId: string; links: LinkKey[] };
 
 export type LinkOp = LinkOpBase & NewLinkOp;
@@ -57,6 +63,8 @@ function keyOf(op: NewLinkOp): string {
       return `${PREFIX}edit:${op.scopeId}/${op.dropId}`;
     case 'member-files':
       return `${PREFIX}member-files:${op.chatId}/${op.memberId}`;
+    case 'reset-files':
+      return `${PREFIX}reset-files:${op.chatId}`;
     case 'end-links':
       return `${PREFIX}end-links:${op.scopeId}`;
   }
@@ -92,6 +100,12 @@ function validateLinkOp(raw: unknown): LinkOp | null {
     if (!isValidUlid(chatId) || typeof memberId !== 'string' || !memberId || memberId.length > MAX_ID) return null;
     if (typeof removed !== 'boolean') return null;
     return { ...base, op, chatId, memberId, removed };
+  }
+  if (op === 'reset-files') {
+    const { chatId, links, reset } = rest;
+    if (!isValidUlid(chatId) || typeof reset !== 'boolean' || !Array.isArray(links)) return null;
+    if (!links.every((id): id is string => typeof id === 'string' && !!id && id.length <= MAX_PERMISSION_ID)) return null;
+    return { ...base, op, chatId, links, reset };
   }
   if (op === 'end-links') {
     const { scopeId, links } = rest;

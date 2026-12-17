@@ -222,7 +222,7 @@ export async function showInviteSheet(chatId: string): Promise<void> {
 
   modal.body.querySelector('[data-action="reset"]')!.addEventListener('click', async () => {
     const sure = confirm(
-      'Reset the invite link? New people won’t be able to use the old link, and members who joined with it may need the new one to keep access.',
+      'Reset the invite link? New people won’t be able to use the old link, and members who joined with it may need the new one to keep access. Public links to files from anyone who loses access stop working too.',
     );
     if (!sure) return;
     try {

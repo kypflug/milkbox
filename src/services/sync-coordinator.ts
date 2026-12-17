@@ -2056,13 +2056,30 @@ export async function ensureInviteLink(chatId: string): Promise<string> {
   return link.webUrl;
 }
 
-/** Host: rotate the invite link — revokes the old link's grants. */
+/**
+ * How long a reset or a removal has to say it went through before
+ * link-lifecycle.ts asks OneDrive instead: well past the time limit on a
+ * request.
+ */
+const REMOVAL_HOLD_MS = 2 * 60_000;
+
+/**
+ * Host: rotate the invite link — revokes the old link's grants. Whoever that
+ * leaves without access has their files lose their "anyone" links after it,
+ * queued first as a removal's are (see removeMember).
+ */
 export async function rotateInviteLink(chatId: string): Promise<string> {
   const record = await db.getChat(chatId);
   if (!record) throw new Error('Unknown chat');
-  const permissions = await chatsApi.listChatPermissions(record);
-  for (const permission of permissions.filter(p => p.isLink)) {
-    await chatsApi.deleteChatPermission(record, permission.id);
+  const links = (await chatsApi.listChatPermissions(record)).filter(p => p.isLink).map(p => p.id);
+  if (links.length) {
+    const cleanup = { op: 'reset-files', chatId, links } as const;
+    await queueLinkOp({ ...cleanup, reset: false }, Date.now() + REMOVAL_HOLD_MS);
+    for (const id of links) await chatsApi.deleteChatPermission(record, id);
+    await queueLinkOp({ ...cleanup, reset: true }).catch(err => {
+      console.debug('[Chats] Could not confirm a reset; it will be looked up:', err);
+    });
+    emit({ type: 'chats-changed' });
   }
   const link = await chatsApi.createInviteLink(record);
   await db.patchChat(chatId, { shareUrl: link.webUrl });
@@ -2072,12 +2089,6 @@ export async function rotateInviteLink(chatId: string): Promise<string> {
 export function getCachedMembers(scopeId: ScopeId): Promise<import('../types').ChatMember[] | undefined> {
   return db.getSetting(membersKey(scopeId));
 }
-
-/**
- * How long a removal has to say it went through before link-lifecycle.ts
- * asks OneDrive instead: well past the time limit on the request.
- */
-const REMOVAL_HOLD_MS = 2 * 60_000;
 
 /**
  * Host: revoke one member's direct permission grant. Consumer OneDrive may

@@ -6,8 +6,9 @@
  *   brings was made on another device, which sends it, or by someone else.
  * - A drop is deleted, wherever that happened: its links are revoked.
  * - A chat is left, deleted, or lost: so are the user's links to drops in it.
- * - The user removes someone from a chat they host: that member's files lose
- *   their "anyone" links, which the member can't reach to remove any more.
+ * - The user removes someone from a chat they host, or resets its invite
+ *   link: the files of whoever that cuts off lose their "anyone" links, which
+ *   they can't reach to remove any more.
  *
  * Deletions aren't queued. The links mb.direct lists are compared with the
  * drops held here, and a drop that's missing is looked for in OneDrive
@@ -32,7 +33,7 @@ import { getProRecord } from './pro';
 import * as coordinator from './sync-coordinator';
 import { validateDropMeta } from './validate-drop';
 import { showToast } from '../components/toast';
-import type { DropMeta } from '../types';
+import type { ChatRecord, DropMeta } from '../types';
 
 const LOCK = 'milkbox:link-lifecycle';
 /** A sync says "something changed" many times over: one look after it settles. */
@@ -56,7 +57,7 @@ const CHAT_GRACE_MS = 24 * 60 * 60_000;
 const LEAVE_WAIT_MS = 20_000;
 
 type EditOp = Extract<LinkOp, { op: 'edit' }>;
-type MemberFilesOp = Extract<LinkOp, { op: 'member-files' }>;
+type CutOffOp = Extract<LinkOp, { op: 'member-files' | 'reset-files' }>;
 type EndLinksOp = Extract<LinkOp, { op: 'end-links' }>;
 
 // ─── when ───
@@ -140,7 +141,8 @@ function settle(op: LinkOp): Promise<boolean> {
     case 'edit':
       return sendEdit(op);
     case 'member-files':
-      return clearMemberFiles(op);
+    case 'reset-files':
+      return clearCutOffFiles(op);
     case 'end-links':
       return endOwed(op);
   }
@@ -232,12 +234,34 @@ async function sendTo(link: ShortLink, op: EditOp): Promise<void> {
 }
 
 /**
- * Take the "anyone" links off a removed member's files, found in OneDrive as
- * well as here: they may have sent one since this device last synced, and
- * once they're out they can't send another. Starting over after a failure
- * finds the ones done already bare.
+ * Whose files a removal or a reset has left to be cleared, or null if it
+ * never happened: it didn't say whether it went through, and what it was to
+ * delete is still there.
+ *
+ * A reset is judged by who is left. Some members may have a grant of their
+ * own, which outlasts the link they joined with, and some may have joined
+ * again with the new one. Anyone OneDrive doesn't name as having access is
+ * taken to have none.
  */
-async function clearMemberFiles(op: MemberFilesOp): Promise<boolean> {
+async function cutOffBy(op: CutOffOp, chat: ChatRecord): Promise<((authorId: string) => boolean) | null> {
+  if (op.op === 'member-files') {
+    if (!op.removed && directGrant(await listChatPermissions(chat), op.memberId)) return null;
+    return id => id === op.memberId;
+  }
+  const permissions = await listChatPermissions(chat);
+  if (!op.reset && permissions.some(permission => op.links.includes(permission.id))) return null;
+  const left = permissions.filter(permission => !op.links.includes(permission.id));
+  const inIt = new Set([chat.host.id, ...left.flatMap(permission => permission.granteeIds)]);
+  return id => !inIt.has(id);
+}
+
+/**
+ * Take the "anyone" links off the files of whoever a removal or a reset cut
+ * off, found in OneDrive as well as here: they may have sent one since this
+ * device last synced, and once they're out they can't send another. Starting
+ * over after a failure finds the ones done already bare.
+ */
+async function clearCutOffFiles(op: CutOffOp): Promise<boolean> {
   const chat = await getChat(op.chatId);
   // Deleted since, and the files with it.
   if (!chat || chat.role !== 'host') return true;
@@ -245,13 +269,13 @@ async function clearMemberFiles(op: MemberFilesOp): Promise<boolean> {
   const scope = await coordinator.resolveScope(scopeId);
   if (scope?.kind !== 'chat') return true;
   try {
-    // The removal never said whether it went through. If they still have their grant, it didn't.
-    if (!op.removed && directGrant(await listChatPermissions(chat), op.memberId)) return true;
+    const isCutOff = await cutOffBy(op, chat);
+    if (!isCutOff) return true;
     const held = await getScopeDrops(scopeId);
     const { upserts } = await listChatDrops(scope, new Map(held.map(drop => [drop.meta.id, drop.eTag])));
     const paths = new Set<string>();
     // Theirs by either version of a drop: anyone in the chat could have rewritten it.
-    for (const { meta } of [...held, ...upserts]) if (meta.author?.id === op.memberId && meta.file) paths.add(meta.file.path);
+    for (const { meta } of [...held, ...upserts]) if (meta.author && isCutOff(meta.author.id) && meta.file) paths.add(meta.file.path);
     for (const path of paths) await removeAnyoneLinks(scopeId, path);
   } catch (err) {
     // Deleted in OneDrive. One drop going while it was read isn't that.
