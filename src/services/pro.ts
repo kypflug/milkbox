@@ -80,8 +80,11 @@ async function save(record: ProRecord): Promise<void> {
   notify();
 }
 
+/** When Microsoft or mb.direct last answered. Not reaching them doesn't count, so the next chance tries again. */
 let lastRefresh = 0;
 let refreshing: Promise<ProRecord | null> | null = null;
+/** Whether the latest refresh left Microsoft alone, for a no it gave lately. */
+let heldBack = false;
 /**
  * Bumped as an activation starts and again once it has saved, with
  * `activating` counting those in progress. A refresh whose run overlapped
@@ -90,6 +93,11 @@ let refreshing: Promise<ProRecord | null> | null = null;
  */
 let epoch = 0;
 let activating = 0;
+
+/** Whether a failed check was an answer all the same, not a failure to get one. */
+function isAnswer(err: unknown): boolean {
+  return err instanceof LinksHttpError || err instanceof ConsentRequiredError;
+}
 
 /** Whether a refresh that started at `started` may still write its result. */
 function refreshMayWrite(started: number): boolean {
@@ -104,20 +112,27 @@ function refreshMayWrite(started: number): boolean {
 async function findPro(started: number, now: boolean): Promise<ProRecord | null> {
   const asked = await getSetting<unknown>(ASKED_KEY);
   const age = typeof asked === 'number' ? Date.now() - asked : Infinity;
-  if (!now && age >= 0 && age < ASK_FLOOR_MS) return null;
-  lastRefresh = Date.now();
+  if (!now && age >= 0 && age < ASK_FLOOR_MS) {
+    heldBack = true;
+    return null;
+  }
   try {
-    if (!(await findLinksConsent())) {
-      await putSetting(ASKED_KEY, Date.now());
+    const allowed = await findLinksConsent();
+    if (!allowed) {
+      lastRefresh = Date.now();
+      // Null isn't a no: the session has run out, and Pro can wait for the next.
+      if (allowed === false) await putSetting(ASKED_KEY, Date.now());
       return null;
     }
     const status = await fetchProStatus();
+    lastRefresh = Date.now();
     if (!refreshMayWrite(started)) return getProRecord();
     const record: ProRecord = { status, checkedAt: Date.now() };
     await save(record);
     return record;
   } catch (err) {
-    // Not a no: the next launch or focus asks again.
+    // Not a no: the next launch, focus or reconnect asks again.
+    if (isAnswer(err)) lastRefresh = Date.now();
     console.debug('[Pro] Check failed:', err instanceof Error ? err.message : err);
     return null;
   }
@@ -129,19 +144,25 @@ async function findPro(started: number, now: boolean): Promise<ProRecord | null>
  * it asked lately). Network failures keep the cached record.
  */
 export function refreshPro({ now = false } = {}): Promise<ProRecord | null> {
+  if (refreshing && now) {
+    // One that's under way may be held back by a recent no; this one isn't.
+    return refreshing.then((record) => (heldBack ? refreshPro({ now }) : record));
+  }
   refreshing ??= (async () => {
+    heldBack = false;
     try {
       const started = epoch;
       const current = await getProRecord();
       if (!current) return await findPro(started, now);
-      lastRefresh = Date.now();
       try {
         const status = await fetchProStatus();
+        lastRefresh = Date.now();
         if (!refreshMayWrite(started)) return getProRecord();
         const next: ProRecord = { status, checkedAt: Date.now() };
         await save(next);
         return next;
       } catch (err) {
+        if (isAnswer(err)) lastRefresh = Date.now();
         if (err instanceof ConsentRequiredError) {
           if (!refreshMayWrite(started)) return getProRecord();
           const next: ProRecord = { ...current, consentLost: true };
@@ -158,7 +179,7 @@ export function refreshPro({ now = false } = {}): Promise<ProRecord | null> {
   return refreshing;
 }
 
-/** refreshPro(), at most once per REFRESH_FLOOR_MS — for focus and resume. */
+/** refreshPro(), at most once per REFRESH_FLOOR_MS after an answer — for focus, resume and reconnect. */
 export function refreshProIfDue(): void {
   if (Date.now() - lastRefresh < REFRESH_FLOOR_MS) return;
   void refreshPro();
@@ -190,6 +211,8 @@ export function describeProError(err: unknown): string {
         return 'This account already has a domain. Disconnect that one first.';
       case 'domain-taken':
         return 'Another account is using that domain.';
+      case 'domain-changed':
+        return 'This account has a different domain now, so nothing was disconnected.';
       default:
         return `mb.direct couldn’t do that (error ${err.status}). Try again.`;
     }
@@ -217,14 +240,22 @@ function activate(code?: string): Promise<ProRecord> {
   return saveFrom(() => (code ? redeemCode(code) : fetchProStatus()));
 }
 
-/** Connect a domain to this account, for its short links (admins only). */
-export async function connectDomain(host: string): Promise<void> {
-  await saveFrom(() => putDomain(host));
+/** Connect a domain to this account, for its short links (admins only) → whether it works: one that was taken down doesn't. */
+export async function connectDomain(host: string): Promise<boolean> {
+  const record = await saveFrom(() => putDomain(host));
+  return record.status.domain?.state === 'active';
 }
 
-/** Disconnect the account's domain. Its links carry on at mb.direct. */
-export async function disconnectDomain(): Promise<void> {
-  await saveFrom(deleteDomain);
+/** Disconnect this domain from the account. Its links carry on at mb.direct. */
+export async function disconnectDomain(host: string): Promise<void> {
+  try {
+    await saveFrom(() => deleteDomain(host));
+  } catch (err) {
+    // It was changed on another device: show the one it has, over any check
+    // under way, which may have read the old one.
+    if (err instanceof LinksHttpError && err.code === 'domain-changed') await activate().catch(() => {});
+    throw err;
+  }
 }
 
 async function beginLinksConsent(action: ProAction): Promise<void> {

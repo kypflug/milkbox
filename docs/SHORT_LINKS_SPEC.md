@@ -478,8 +478,8 @@ CREATE TABLE retired_codes (
   host            TEXT              -- from migration 0005: as the link's; blanked when owner is
 );
 
--- From migration 0005: `domains`, the accounts' own domains. See
--- CUSTOM_DOMAINS_SPEC.md, "Data model".
+-- From migration 0005: `domains`, the accounts' own domains; and from 0007,
+-- `domain_takedowns`. See CUSTOM_DOMAINS_SPEC.md, "Data model".
 
 -- From phase 3 (migration 0003): one row per OneDrive permission an
 -- account's file links use, or used and the client hasn't deleted yet
@@ -538,7 +538,7 @@ Milkbox API: JSON, CORS allowing only `https://milkbox.stuntcamp.app` and
 | `GET /api/releases` | `{ release }`: the account's list of releases, oldest first, 100 at a time (every answer that carries the list does the same); the client confirms a page and asks again. |
 | `POST /api/releases/done` `{ release: [{ itemId, permissionId }] }` | The client deleted these from OneDrive (or found them gone): off the list. One a new link has taken back meanwhile stays. |
 | `POST /api/releases` `{ attemptId, scopeId, driveId?, itemId, permissionIds }` | The client made these (0–25) for a create or a change of access that failed or went unanswered. In one transaction the create's attempt is cancelled (if it lands later, it's refused with `409 attempt-cancelled`), the permissions are marked Milkbox's (never adopted), and those no live link lists join the list → `{ release }`. Not Pro-only, but each report counts toward the daily 200 creates, and an account with 1,000 releases waiting gets `429 too-many-releases`. |
-| `DELETE /api/me?release=1` | Erase the caller: every link (retired, not reissued), their own domain and the account row. A redeemed code stays bound, so erasing data doesn't end pro. Every permission Milkbox made for the account's links is released, not forgotten, so an erase whose answer is lost loses nothing; adopted ones are forgotten. Returns `{ release }`, for the client to delete and confirm as after a revoke. The cron deletes an erased account's rows 30 days on. Without `release=1`, an account with any permission Milkbox made gets `409 update-app` and nothing is erased; the check is in the erase's transaction. |
+| `DELETE /api/me?release=1` | Erase the caller: every link (retired, not reissued), their own domain and the account row. (A domain an admin disabled leaves its name and the takedown, not whose it was.) A redeemed code stays bound, so erasing data doesn't end pro. Every permission Milkbox made for the account's links is released, not forgotten, so an erase whose answer is lost loses nothing; adopted ones are forgotten. Returns `{ release }`, for the client to delete and confirm as after a revoke. The cron deletes an erased account's rows 30 days on. Without `release=1`, an account with any permission Milkbox made gets `409 update-app` and nothing is erased; the check is in the erase's transaction. |
 | `POST /api/admin/codes` | Mint `{ label?, expiresAt? }` → `{ id, code, label, expiresAt }` (plaintext only here). `expiresAt` defaults to 30 days, `null` means never, at most a year. |
 | `GET /api/admin/codes[?before=<id>]` | Newest first, 100 a page, with status and redeemer name → `{ codes, next }`; `next` is the cursor for the page after, or null. Settings › Admin shows "Show older codes" while there's one. |
 | `POST /api/admin/codes/:id/revoke` | Revoke, which freezes the redeemer's links. With `{ disableLinks: true, reason? }` it disables them all instead, and their domain → `{ disabled }`, how many links. Works on a code already revoked. |
@@ -575,10 +575,13 @@ link. Creates are capped at 200 per account per day.
     no cached entitlement asks Microsoft for the `links` token silently, at
     launch and on focus. Microsoft remembers the consent for the account, so
     it succeeds only if Pro was turned on somewhere before; then the device
-    asks `/api/me` and Pro is on, with nothing to tap. A no is kept for six
-    hours, except that opening Settings asks again. The question shows
-    nothing, never redirects and opens no hidden iframe, and not getting an
-    answer (offline) isn't kept as a no.
+    asks `/api/me` and Pro is on, with nothing to tap. The question shows
+    nothing, never redirects and opens no hidden iframe.
+  - A no is kept for six hours, except that opening Settings asks again.
+    Microsoft can refuse a session that has run out in the same words
+    (`invalid_grant`), so a refusal counts as a no only if the session still
+    renews. Not reaching Microsoft or `mb.direct` isn't a no either, and the
+    next focus or reconnect tries again.
   - The first time still takes a tap, because Microsoft has to ask.
 - `src/services/links.ts` (new): create/update/revoke orchestration.
   - **File create:** Graph `createLink`/`invite` first, then `POST
@@ -703,7 +706,9 @@ npx wrangler d1 execute milkbox-links --remote --command "UPDATE links SET disab
 ```
 
 For everything an account had, use `WHERE owner = (SELECT owner FROM links
-WHERE code = '<code>')`, and the same on its `domains` row.
+WHERE code = '<code>')`, and the same on its `domains` row. If the domain has
+been disconnected since, its takedown is in `domain_takedowns`: delete the row
+there with `WHERE host = '<domain>'`.
 
 ## Abuse and safety
 

@@ -613,8 +613,8 @@ export function mountProSettings(panel: HTMLElement): ProSettingsApi {
         return;
       }
       void run(form.querySelector<HTMLButtonElement>('button[type="submit"]'), async () => {
-        await connectDomain(host);
-        showToast('Domain connected. New links use it.');
+        if (await connectDomain(host)) showToast('Domain connected. New links use it.');
+        else showToast('Domain connected, but it was disabled earlier, so links don’t open there.', 'error');
       });
     } else if (form.matches('[data-code-form]')) {
       event.preventDefault();
@@ -732,9 +732,10 @@ export function mountProSettings(panel: HTMLElement): ProSettingsApi {
     }
 
     if (button.dataset.domainDisconnect !== undefined) {
-      if (!confirm(`Disconnect ${domain}? Links stop opening there. The same links keep working at mb.direct.`)) return;
+      const host = domain;
+      if (!host || !confirm(`Disconnect ${host}? Links stop opening there. The same links keep working at mb.direct.`)) return;
       void run(button, async () => {
-        await disconnectDomain();
+        await disconnectDomain(host);
         showToast('Domain disconnected');
       });
       return;

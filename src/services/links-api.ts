@@ -190,9 +190,9 @@ export async function putDomain(host: string): Promise<ProStatus> {
   return validateProStatus(await linksFetch('/api/domain', { method: 'PUT', body: { host } }));
 }
 
-/** Disconnect the account's domain → its new status. The links carry on at mb.direct. */
-export async function deleteDomain(): Promise<ProStatus> {
-  return validateProStatus(await linksFetch('/api/domain', { method: 'DELETE' }));
+/** Disconnect this domain, if it's still the account's → its new status. The links carry on at mb.direct. */
+export async function deleteDomain(host: string): Promise<ProStatus> {
+  return validateProStatus(await linksFetch('/api/domain', { method: 'DELETE', body: { host } }));
 }
 
 /**

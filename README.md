@@ -93,7 +93,8 @@ built as an installable PWA. Live at [milkbox.stuntcamp.app](https://milkbox.stu
   links stay. Settings › Pro can also delete every link and the rest
   of what `mb.direct` keeps. The id stays only on the code you redeemed,
   because that is what makes you Pro, and, for at most 30 days, on any file
-  link's OneDrive ids whose sharing your browser hasn't removed yet.
+  link's OneDrive ids whose sharing your browser hasn't removed yet. If an
+  admin disabled your domain for abuse, its name stays too, without your id.
 
 ## Development
 

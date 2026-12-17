@@ -579,6 +579,8 @@ function setupResumeHandler(): void {
     });
   });
   window.addEventListener('online', catchUp);
+  // A window that was in view all along: Pro may have been turned on elsewhere.
+  window.addEventListener('focus', () => refreshProIfDue());
 }
 
 /**

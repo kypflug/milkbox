@@ -132,7 +132,23 @@ ALTER TABLE links ADD COLUMN host TEXT;          -- null: mb.direct only, as for
 ALTER TABLE retired_codes ADD COLUMN host TEXT;  -- so a revoked link answers 410 there too
 ```
 
-Like migration 0002, it has the later stage's columns from the start, so
+Migration `0007_domain_takedowns.sql` keeps a takedown apart from the
+connection, so that removing a domain doesn't lift it:
+
+```sql
+CREATE TABLE domain_takedowns (
+  host             TEXT PRIMARY KEY,
+  disabled_at      INTEGER NOT NULL,
+  disabled_reason  TEXT
+);
+```
+
+A disabled domain's row moves here when it's disconnected or its account is
+erased, with nothing about whose it was. Connecting the domain again, by
+anyone, moves it back, still disabled. Only an admin lifts it: "Undoing a
+takedown" in SHORT_LINKS_SPEC.md.
+
+Like migration 0002, 0005 has the later stage's columns from the start, so
 stage 2 adds behaviour. In stage 1 the row is typed by hand, so the `CHECK`
 refuses a host that could never match a request: a capital, a scheme, a path,
 a port or a trailing dot. (Settings now writes it, through `PUT /api/domain`,
@@ -198,9 +214,9 @@ Stage 1:
 | `GET /api/me`, `POST /api/redeem` | Add `domain: { host, state }` when the account has one. `state` is `active` or `inactive` (unproven or disabled); the app treats any other value, from a later Worker, as inactive. Older apps ignore it. |
 | `POST /api/links` | Takes an optional `host`. It must be the caller's active domain, or `409 domain-inactive` (`400 bad-host` if it isn't text). Without it the link is on `mb.direct` only, so older apps behave as before. |
 | `GET /api/links` and other link answers | Add `host`: the domain the link is on if that domain is working, otherwise `null`. The app shows `host ?? 'mb.direct'` and needs no logic of its own. |
-| `DELETE /api/me` | Also deletes the account's `domains` row, in the same transaction. |
-| `PUT /api/domain` `{ host }` | Connect a domain to the caller's account → the same body as `/api/me`. Admins only (`403 forbidden`), so it asks for no proof. `400 bad-domain` for anything but the name of a domain of one's own: no scheme, port or path, no IP address, nothing at or under `mb.direct`, `stuntcamp.app`, `workers.dev` or `pages.dev`. `409 domain-exists` if the account has another one, `409 domain-taken` if another account has proven this one. The one that's already connected changes nothing, a takedown included. |
-| `DELETE /api/domain` | Disconnect it → the same body. Always allowed, Pro or not. |
+| `DELETE /api/me` | Also deletes the account's `domains` row, in the same transaction. If the domain was disabled, its name and the takedown stay. |
+| `PUT /api/domain` `{ host }` | Connect a domain to the caller's account → the same body as `/api/me`. Admins only (`403 forbidden`), so it asks for no proof. `400 bad-domain` for anything but the name of a domain of one's own: no scheme, port or path, no IP address, nothing at or under `mb.direct`, `stuntcamp.app`, `workers.dev` or `pages.dev`. `409 domain-exists` if the account has another one, `409 domain-taken` if another account has proven this one. The one that's already connected changes nothing, and one that was disabled is still disabled (`inactive`). The domain and the account row are written in one transaction, so an erase on another device can't land between them. |
+| `DELETE /api/domain` `{ host }` | Disconnect that domain → the same body. Always allowed, Pro or not. `409 domain-changed` if the account has another one by now, which stays. Disconnecting a disabled one keeps the takedown. |
 
 Stage 2:
 
@@ -208,7 +224,7 @@ Stage 2:
 | --- | --- |
 | `PUT /api/domain` `{ host }` | For any Pro user: claim a domain → its state and the DNS records to add. Counts toward the daily creates. An admin's own is still connected at once. |
 | `POST /api/domain/check` | Look at DNS and Cloudflare now → the state. Uses the names limiter. |
-| `DELETE /api/domain` | Also removes Cloudflare's hostname. It must keep a takedown, or deleting and claiming again would undo one. |
+| `DELETE /api/domain` `{ host }` | Also removes Cloudflare's hostname. |
 | `GET /api/admin/domains` | Every domain, its state and its owner's name. |
 | `POST /api/admin/domains/:host/disable` `{ reason }` | Takedown: every path on the host shows the "disabled" page. |
 
@@ -279,7 +295,7 @@ Cloudflare account, which is also the Worker's. Only an admin can connect one.
 | Pro ends | The domain keeps serving the frozen links. No changes except removing it. |
 | Owner removes it | Row deleted, Cloudflare hostname deleted. |
 | Account erased | As above, and every link is retired. |
-| Admin disables the domain | Every path there shows "disabled". The links still open at `mb.direct` unless they're disabled too. |
+| Admin disables the domain | Every path there shows "disabled". The links still open at `mb.direct` unless they're disabled too. Removing the domain and adding it again doesn't enable it. |
 | Admin disables all an account's links | Its domain is disabled as well (built in phase 5). |
 
 D1 and Cloudflare can't share a transaction, so removals go through a small
@@ -385,6 +401,8 @@ INSERT INTO domains (host, owner, created_at, verified_at)
 SELECT 'example.link', redeemed_by, unixepoch() * 1000, unixepoch() * 1000
 FROM upgrade_codes WHERE code_last4 = '4HWD' AND redeemed_by IS NOT NULL AND revoked_at IS NULL;
 ```
+
+Look for the domain in `domain_takedowns` first: this doesn't check it.
 
 ### With phases 4 and 5
 
@@ -546,9 +564,10 @@ and Share on a phone.
 12. `git grep` finds the real domain nowhere.
 
 Connecting in Settings was run the same day in Edge, against the same Worker
-with all six migrations: an account with no links connects a domain, its next
-link is on it, and it can be disconnected, erased with everything else and
-connected again, still with no link. The refusals in "API" were checked too.
+with all seven migrations: an account with no links connects a domain, its
+next link is on it, and it can be disconnected, erased with everything else and
+connected again, still with no link. A disabled one stays disabled through
+both. The refusals in "API" were checked too.
 
 To see the personal site locally without any DNS, add a `domains` row to the
 local D1 (`npx wrangler d1 execute milkbox-links --local --command "…"`) and

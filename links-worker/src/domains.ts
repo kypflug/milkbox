@@ -93,6 +93,43 @@ export async function checkLinkHost(env: Env, oid: string, value: unknown): Prom
   return domain.host;
 }
 
+/**
+ * Connect a domain to an account, with its takedown if it has one. Nothing
+ * changes if the account has a domain already, or the domain an account:
+ * both are unique indexes, so two requests at once can't break them.
+ */
+export function connectDomainStatements(env: Env, owner: string, host: string, now: number): D1PreparedStatement[] {
+  return [
+    env.DB.prepare(
+      `INSERT INTO domains (host, owner, created_at, verified_at, disabled_at, disabled_reason)
+       SELECT asked.host, ?2, ?3, ?3, kept.disabled_at, kept.disabled_reason
+       FROM (SELECT ?1 AS host) asked LEFT JOIN domain_takedowns kept ON kept.host = asked.host
+       WHERE true
+       ON CONFLICT DO NOTHING`,
+    ).bind(host, owner, now),
+    // Back in `domains`, so it's in one place: whoever lifts it finds it there.
+    env.DB.prepare(
+      `DELETE FROM domain_takedowns
+       WHERE host = ?1 AND EXISTS (SELECT 1 FROM domains WHERE host = ?1 AND owner = ?2 AND disabled_at IS NOT NULL)`,
+    ).bind(host, owner),
+  ];
+}
+
+/**
+ * Remove the `domains` row that meets `which` (SQL, with its values). Its
+ * takedown stays, if it has one, with nothing about whose it was, so
+ * removing a domain and connecting it again doesn't lift it.
+ */
+export function removeDomainStatements(env: Env, which: string, values: Array<string | number>): D1PreparedStatement[] {
+  return [
+    env.DB.prepare(
+      `INSERT OR REPLACE INTO domain_takedowns (host, disabled_at, disabled_reason)
+       SELECT host, disabled_at, disabled_reason FROM domains WHERE disabled_at IS NOT NULL AND ${which}`,
+    ).bind(...values),
+    env.DB.prepare(`DELETE FROM domains WHERE ${which}`).bind(...values),
+  ];
+}
+
 /** Take down an account's domain, with all its links (api.ts): nothing opens there until it's enabled again. */
 export function disableDomainStatement(env: Env, owner: string, reason: string | null, now: number): D1PreparedStatement {
   return env.DB.prepare('UPDATE domains SET disabled_at = ?2, disabled_reason = ?3 WHERE owner = ?1 AND disabled_at IS NULL').bind(

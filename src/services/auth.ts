@@ -381,28 +381,49 @@ export const hasShareConsent = (): Promise<boolean> => hasConsent('share');
 export const hasLinksConsent = (): Promise<boolean> => hasConsent('links');
 
 /**
+ * The base scopes for a renewal nothing else may share. MSAL merges requests
+ * in flight for the same scopes in the same order, whatever else they ask
+ * for, so a Graph call that only needed its cached token would otherwise
+ * fail along with a background check, and redirect.
+ */
+const BASE_SCOPES_APART = [...BASE_SCOPES].reverse();
+
+/** Microsoft said no to a token request, rather than failing to answer it. */
+function isRefusal(err: unknown): boolean {
+  return err instanceof InteractionRequiredAuthError || (err instanceof AuthError && err.errorCode === 'invalid_grant');
+}
+
+/**
  * Whether the account has allowed the links tier already, on another device
  * say: the same question for a background check nobody asked for. It shows
  * nothing, never redirects, and opens no hidden iframe, which could hold
- * things up for seconds. Throws when it couldn't find out (offline, or the
- * session has run out), so that isn't taken for a no.
+ * things up for seconds. Null when the session has run out, which leaves no
+ * way to tell; throws when Microsoft can't be reached.
  */
-export async function findLinksConsent(): Promise<boolean> {
+export async function findLinksConsent(): Promise<boolean | null> {
   const msal = getMsal();
   const account = getAccount();
-  if (!account) return false;
-  const quietly = { account, cacheLookupPolicy: CacheLookupPolicy.AccessTokenAndRefreshToken };
-  // The session first, so that the answer below is about the permission. If
-  // it has run out, this throws, and the app's next Graph call renews it.
-  await msal.acquireTokenSilent({ ...quietly, scopes: BASE_SCOPES });
+  if (!account) return null;
   try {
-    const result = await msal.acquireTokenSilent({ ...quietly, scopes: LINKS_SCOPES });
+    const result = await msal.acquireTokenSilent({
+      scopes: LINKS_SCOPES,
+      account,
+      cacheLookupPolicy: CacheLookupPolicy.AccessTokenAndRefreshToken,
+    });
     if (!result.fromCache) backupMsalCache().catch(() => {});
-    return Boolean(result.accessToken);
+    return true;
   } catch (err) {
-    if (err instanceof InteractionRequiredAuthError) return false;
-    if (err instanceof AuthError && err.errorCode === 'invalid_grant') return false;
-    throw err;
+    if (!isRefusal(err)) throw err;
+  }
+  // A session that has run out can be refused in the same words as a missing
+  // permission. If the session still renews, it was the permission.
+  try {
+    await msal.acquireTokenSilent({ scopes: BASE_SCOPES_APART, account, cacheLookupPolicy: CacheLookupPolicy.RefreshToken });
+    backupMsalCache().catch(() => {});
+    return false;
+  } catch (err) {
+    if (!isRefusal(err)) throw err;
+    return null;
   }
 }
 

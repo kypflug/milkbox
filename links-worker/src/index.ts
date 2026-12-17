@@ -71,7 +71,7 @@ async function route(request: Request, env: Env, path: string): Promise<Response
   }
   if (path === '/api/domain') {
     if (method === 'PUT') return connectDomain(request, env, creator);
-    if (method === 'DELETE') return disconnectDomain(env, creator);
+    if (method === 'DELETE') return disconnectDomain(request, env, creator);
     throw new HttpError(405, 'method-not-allowed');
   }
   if (path === '/api/links') {
