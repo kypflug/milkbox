@@ -27,9 +27,11 @@
   at `mb.direct` show text a link's owner wrote: escape all of it, never
   show who made a link, and keep their CSP to the Worker's own files.
 - People opening a private link sign in to a separate app registration,
-  "Milkbox Links" (`openid email`, no API permissions). The Worker checks
-  the ID token (signature, `iss`, `tid`, `aud`, `exp`, `nonce`, `state`),
-  keeps the address and account id only in a signed session cookie, stores
+  "Milkbox Links" (`openid email`, no API permissions; `profile` too, only
+  for "Sign in as its owner"). The Worker checks the ID token (signature,
+  `iss`, `tid`, `aud`, `exp`, `nonce`, `state`), and must accept one with no
+  `oid`, since Microsoft sends that only with `profile`. It keeps the address
+  and any account id only in a signed session cookie, stores
   nothing about visitors, and shows nothing about a link to someone it
   isn't shared with.
 - Treat everything parsed from OneDrive as untrusted input: shared-chat JSON

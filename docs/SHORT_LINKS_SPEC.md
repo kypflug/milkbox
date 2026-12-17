@@ -134,6 +134,11 @@ Milkbox users. They sign in to a **second, minimal app registration**,
   email address". `email` still arrives without `profile`, so the Worker
   asks for less. A never-consented account then sees two lines: "Sign you
   in" and "View your email address".
+- **Without `profile`, Microsoft leaves out `oid`.** Its claims reference
+  says so, but S4 missed it: the account it used had already granted
+  `profile`, and Microsoft kept sending every claim that covers. The Worker
+  first shipped requiring `oid`, so it turned away first-time visitors. It's
+  now optional for visitors, who are matched by address.
 - Flow: `GET /<code>` (private, no session) → "This link is private. Sign in
   to open it." → `GET /auth/start?next=/<code>` sets a short-lived signed
   cookie holding `state` + `nonce` (`mb_a`: ten minutes, `Path=/auth/callback;
@@ -152,7 +157,10 @@ Milkbox users. They sign in to a **second, minimal app registration**,
   (an MSA's `oid` doesn't vary by app) while `sub` differs. The `oid` lets
   the owner in: a session whose `oid` is the link's owner opens it whatever
   the list says, so owners never name themselves (the sheet refuses their
-  own address, and OneDrive won't invite it). `sub` isn't used.
+  own address, and OneDrive won't invite it). `sub` isn't used. An owner
+  whose token has no `oid` gets the 403 page, so when the session has none
+  that page offers everyone "Sign in as its owner"
+  (`/auth/start?next=/<code>&owner=1`), which asks for `profile` too.
 - A first-time visitor sees Microsoft's consent screen for "Milkbox Links"
   once. The gate page says so: "Microsoft will ask once whether Milkbox
   Links may see your email address."
@@ -161,8 +169,11 @@ Milkbox users. They sign in to a **second, minimal app registration**,
   because a second consent screen was open in the same browser, and the
   retry worked. `/auth/callback` answers any `error` with "Microsoft
   couldn't finish signing you in" and Try again, which restarts
-  `/auth/start` with the same `next`.
-- Session cookie `mb_s`: HMAC-signed `{email, oid, exp}`, 12 hours,
+  `/auth/start` with the same `next` (and `owner`). Nothing is logged, so
+  the page shows a short code for what failed (`microsoft-server_error`,
+  `state`, `token`).
+- Session cookie `mb_s`: HMAC-signed `{email, oid, exp}` (`oid` may be
+  null), 12 hours,
   `HttpOnly; Secure; SameSite=Lax; Path=/`, scoped to the short domain only.
   Both cookies are signed with `SESSION_KEY`, each under its own purpose, so
   neither passes for the other. `next` is only ever `/<code>`. Nothing about

@@ -9,6 +9,8 @@
  * it holds. A signed-in visitor sees which account they're using.
  */
 
+import type { Visitor } from './jwt';
+
 export function escapeHtml(value: string): string {
   return value
     .replace(/&/g, '&amp;')
@@ -103,8 +105,12 @@ export function gatePage(code: string): string {
   });
 }
 
-/** Signed in, but not as anyone the link names. Nothing about the link. */
-export function deniedPage(code: string, email: string | null): string {
+/**
+ * Signed in, but not as anyone the link names. Nothing about the link. The
+ * owner gets this too when the sign-in had no account id to know them by
+ * (jwt.ts), so then everyone is offered the sign-in that asks for one.
+ */
+export function deniedPage(code: string, { email, oid }: Visitor): string {
   const said = email
     ? `You’re signed in as ${escapeHtml(email)}, and this link wasn’t shared with that account.`
     : 'Your Microsoft account has no email address, so it can’t open links shared by address.';
@@ -113,18 +119,23 @@ export function deniedPage(code: string, email: string | null): string {
     body: `<h1 class="lp-title">This link wasn’t shared with you</h1>
 <p class="lp-message">${said}</p>
 <div class="lp-actions"><a class="lp-button" href="/auth/start?next=/${escapeHtml(code)}&amp;switch=1">Use another account</a></div>
-<p class="lp-note"><a href="/auth/signout?next=/${escapeHtml(code)}">Sign out</a></p>`,
+${oid === null ? `<p class="lp-note">Did you make this link? <a href="/auth/start?next=/${escapeHtml(code)}&amp;owner=1">Sign in as its owner</a>. Microsoft may ask to share your basic profile, so mb.direct can tell it’s you.</p>\n` : ''}<p class="lp-note"><a href="/auth/signout?next=/${escapeHtml(code)}">Sign out</a></p>`,
   });
 }
 
-/** Microsoft sent back an error, or the sign-in couldn't be matched to this browser's. */
-export function signInErrorPage(next: string): string {
-  const retry = next === '/' ? '' : `<div class="lp-actions"><a class="lp-button" href="/auth/start?next=${escapeHtml(next)}">Try again</a></div>`;
+/**
+ * Microsoft sent back an error, or the sign-in couldn't be matched to this
+ * browser's. `reason` is a short fixed code saying which, since nothing is
+ * logged: whoever reports the page can read it out.
+ */
+export function signInErrorPage(next: string, reason: string, owner = false): string {
+  const retry = next === '/' ? '' : `<div class="lp-actions"><a class="lp-button" href="/auth/start?next=${escapeHtml(next)}${owner ? '&amp;owner=1' : ''}">Try again</a></div>`;
   return shell({
     title: 'Sign-in didn’t finish · mb.direct',
     body: `<h1 class="lp-title">Microsoft couldn’t finish signing you in</h1>
 <p class="lp-message">${retry ? 'Try again. If another Microsoft sign-in window is open, close it first.' : 'Open the link you were given and sign in again.'}</p>
-${retry}`,
+${retry}
+<p class="lp-note">Error code: ${escapeHtml(reason)}</p>`,
   });
 }
 

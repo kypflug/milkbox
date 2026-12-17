@@ -9,7 +9,8 @@
  *   00000000-0000-0000-<Graph id>.
  * - Visitor ID tokens: from signing in to "Milkbox Links" to open a private
  *   link (S4): `aud` = that app, the `nonce` this Worker sent, and `email`.
- *   Their `oid` is the same as in Milkbox's own tokens for the account.
+ *   Microsoft adds `oid` only for an account that has let the app see its
+ *   profile; it's then the same as in Milkbox's own tokens.
  */
 
 import { HttpError } from './http';
@@ -162,8 +163,12 @@ async function verifiedClaims(token: string, audience: string): Promise<Record<s
   if (claims.aud !== audience) throw unauthorized();
   if (typeof claims.exp !== 'number' || claims.exp < now - SKEW_S) throw unauthorized();
   if (typeof claims.nbf === 'number' && claims.nbf > now + SKEW_S) throw unauthorized();
-  if (typeof claims.oid !== 'string' || !OID.test(claims.oid)) throw unauthorized();
   return claims;
+}
+
+/** The token's account id, lower-cased, or null if it has none. */
+function accountId(claims: Record<string, unknown>): string | null {
+  return typeof claims.oid === 'string' && OID.test(claims.oid) ? claims.oid.toLowerCase() : null;
 }
 
 /** Validate a `links`-tier access token; throws HttpError(401) if it isn't one. */
@@ -173,15 +178,20 @@ export async function verifyCreatorToken(token: string, env: Env): Promise<Creat
   // an access token for the links scope, requested by Milkbox itself, counts.
   if (claims.azp !== env.CLIENT_ID) throw unauthorized();
   if (typeof claims.scp !== 'string' || !claims.scp.split(' ').includes('links')) throw unauthorized();
+  const oid = accountId(claims);
+  if (!oid) throw unauthorized();
   const name = typeof claims.name === 'string' ? claims.name.trim().slice(0, 100) || null : null;
-  return { oid: (claims.oid as string).toLowerCase(), name };
+  return { oid, name };
 }
 
 export interface Visitor {
   /** The address the account signs in with, lower-cased; null for an account with none (a phone number). */
   email: string | null;
-  /** The account, as in Milkbox's own tokens: a link's owner can always open it. */
-  oid: string;
+  /**
+   * The account, as in Milkbox's own tokens: a link's owner can always open
+   * it. Null for most visitors, who aren't asked for their profile.
+   */
+  oid: string | null;
 }
 
 /** An address as private links name them; anything else counts as none. */
@@ -200,7 +210,7 @@ export async function verifyVisitorToken(token: string, env: Env, nonce: string)
   // MSA keeps the case the address was typed in at sign-up (S4).
   const raw = typeof claims.email === 'string' ? claims.email.trim().toLowerCase() : '';
   const email = raw.length <= MAX_EMAIL && EMAIL.test(raw) ? raw : null;
-  return { email, oid: (claims.oid as string).toLowerCase() };
+  return { email, oid: accountId(claims) };
 }
 
 /** The bearer token on a request, or a 401. */
