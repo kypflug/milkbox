@@ -11,7 +11,10 @@
     Pro user sharing a file with a short link (OneDrive `createLink` and
     `invite`, and removing those permissions again);
   - the `links` tier (`api://<CLIENT_ID>/links`), only after the user enters
-    an upgrade code or turns Pro on in Settings.
+    an upgrade code or turns Pro on in Settings. Once the account has granted
+    it, its other devices may use it without another action: a background
+    check asks Microsoft silently (`findLinksConsent`), never redirects or
+    prompts, and contacts `mb.direct` only if the grant is there.
 - The one server is the Milkbox Pro link service in `links-worker/`
   (`mb.direct`). It may hold only what `docs/SHORT_LINKS_SPEC.md` lists:
   account ids and names, upgrade codes as hashes, an account's own domain, and

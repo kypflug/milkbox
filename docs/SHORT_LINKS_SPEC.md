@@ -3,8 +3,7 @@
 Status: in progress. Decisions taken 2026-12-14. All five spikes ran on
 2026-12-14 and 2026-12-15, and their results are folded in below (summary in
 "Spikes"). Phases 1 to 4 (upgrade codes; public URL and text links; public
-file links; private links) have shipped. Phase 5 (lifecycle) was built on
-2026-12-17 and isn't deployed yet (see "Implementation phases"). A Pro user's
+file links; private links) and phase 5 (lifecycle) have shipped. A Pro user's
 own domain for their links has its own
 spec, [CUSTOM_DOMAINS_SPEC.md](CUSTOM_DOMAINS_SPEC.md).
 
@@ -529,7 +528,7 @@ Milkbox API: JSON, CORS allowing only `https://milkbox.stuntcamp.app` and
 
 | Method & path | Does |
 | --- | --- |
-| `GET /api/me` | `{ pro, source: 'allowlist'\|'code'\|'admin'\|null, admin, code?: { last4, redeemedAt }, proEndedAt?, domain?: { host, state } }`. Read-only: checking from another device never re-creates an erased account. The account row is written on a successful redeem or a mint (and, from phase 2, a link). |
+| `GET /api/me` | `{ pro, source: 'allowlist'\|'code'\|'admin'\|null, admin, code?: { last4, redeemedAt }, proEndedAt?, domain?: { host, state } }`. Read-only: checking from another device never re-creates an erased account. The account row is written on a successful redeem or a mint (and, from phase 2, a link or a connected domain). |
 | `POST /api/redeem` `{ code }` | Bind the code to the caller → the same body as `/api/me`. Errors: `invalid-code` (400 malformed, 404 unknown or revoked), `code-used` (409), `code-expired` (410), `already-pro` (409, code not spent), `rate-limited` (429). |
 | `GET /api/links[?before=<cursor>]` | The caller's links, newest first, 500 a page → `{ links, next }`; the cursor is `<createdAt>.<code>`. Every field except `od_*`, with `host` only while that domain works, with the text cut to a 200-character `excerpt` (the client has the drop). The first page also has `pendingReleases`, how many permissions are on the list of releases; asking for it first retires the caller's expired links, so they aren't in it. Pro or not, so a frozen link can still be seen and revoked. |
 | `GET /api/names/:name` | `{ available, reason? }` for a custom name: taken, reserved, held, or malformed. Pro only, 60 a minute per account. |
@@ -572,6 +571,15 @@ link. Creates are capped at 200 per account per day.
   "Turn on Pro" as an allowlisted user) and so holds a `links`-tier
   consent. **An account that never does makes no request to `mb.direct`,
   ever.**
+  - **An account turns Pro on once, not once a device.** A device that has
+    no cached entitlement asks Microsoft for the `links` token silently, at
+    launch and on focus. Microsoft remembers the consent for the account, so
+    it succeeds only if Pro was turned on somewhere before; then the device
+    asks `/api/me` and Pro is on, with nothing to tap. A no is kept for six
+    hours, except that opening Settings asks again. The question shows
+    nothing, never redirects and opens no hidden iframe, and not getting an
+    answer (offline) isn't kept as a no.
+  - The first time still takes a tap, because Microsoft has to ask.
 - `src/services/links.ts` (new): create/update/revoke orchestration.
   - **File create:** Graph `createLink`/`invite` first, then `POST
     /api/links`. If the Worker call fails, report the OneDrive permissions
@@ -650,14 +658,15 @@ link. Creates are capped at 200 per account per day.
   account has links (all of phase 1), the same place holds "Delete my data
   at mb.direct", which calls `DELETE /api/me`. Drawing the section makes no
   request and needs no consent; consent is asked when a code is submitted
-  or Pro is turned on. Once Pro is on, opening Settings refreshes the
-  status, as launch and focus do.
+  or Pro is turned on. Opening Settings then refreshes the status, as launch
+  and focus do, or finds out that Pro is on elsewhere (see `pro.ts` above).
 - **Settings › Admin** (admins only): Mint a code (label, expiry) → the code
   with Copy/Share; a code list (unredeemed · redeemed by *name* · revoked ·
   expired) with Revoke and, for one that was redeemed, a "Disable all its
   links too" option, also once it's revoked; "Disable a link" by code or
   address, on `mb.direct` or a personal domain, with a reason, and optionally
-  everything else its owner has.
+  everything else its owner has. "Your own domain" connects the admin's
+  ([CUSTOM_DOMAINS_SPEC.md](CUSTOM_DOMAINS_SPEC.md)).
 
 **Scope of v1:** links for drops you wrote, in the private feed or in any
 chat. File links in chats work only where you're the host, since the file is
@@ -674,8 +683,8 @@ on a file needs the file to be in your own OneDrive.
 
 | Event | What happens |
 | --- | --- |
-| Drop edited (text, URL) | Link changed from the device that made the edit, once the edit is in OneDrive. That device needs Pro turned on: one that never turned it on makes no request to `mb.direct`, so the link keeps what it had until the next edit from one that did. An address the Worker refuses (a short link, say) leaves the link on the old one, and Milkbox says so. Captions can't be edited in Milkbox, so a file link's doesn't change. |
-| Drop deleted | Links deleted, however the drop went: in Milkbox, on another device, in OneDrive on the web, or by a chat host (the next sync pass on any of the owner's devices with Pro turned on notices). The delete's toast says so, and Undo keeps the link. The file folder's deletion takes its OneDrive permissions with it, so it's also a hard revoke of any OneDrive URL a visitor kept. |
+| Drop edited (text, URL) | Link changed from the device that made the edit, once the edit is in OneDrive. That device needs Pro on, which it turns on by itself once the account has it: one without it makes no request to `mb.direct`, so the link keeps what it had until the next edit from one that has it. An address the Worker refuses (a short link, say) leaves the link on the old one, and Milkbox says so. Captions can't be edited in Milkbox, so a file link's doesn't change. |
+| Drop deleted | Links deleted, however the drop went: in Milkbox, on another device, in OneDrive on the web, or by a chat host (the next sync pass on any of the owner's devices with Pro on notices). The delete's toast says so, and Undo keeps the link. The file folder's deletion takes its OneDrive permissions with it, so it's also a hard revoke of any OneDrive URL a visitor kept. |
 | Whole `Apps/Milkbox` folder deleted | Milkbox can't tell this apart from a reset, so links survive it: the new folder is younger than they are. Settings › About says so, and "Delete all my links" is the way to erase them. |
 | Link revoked | Worker row deleted and the OneDrive permissions it alone used removed, so the short link and, unless another of the owner's links shares it, the OneDrive URL stop working. The code moves to `retired_codes`. |
 | Link expires | The Worker refuses it from `expires_at` on (page: "This link has expired"). It's then retired exactly as by a revoke, by the owner's next refresh or the daily cron, whichever is first; its OneDrive permissions join the list of releases for the owner's client to remove, and the code answers `410`. The Worker does this, not the client, so a device with a wrong clock can't end a link early. OneDrive's own expiry isn't used, because one OneDrive permission can serve several short links (S2). |
@@ -1051,7 +1060,8 @@ Two personal accounts A (pro) and B, plus a logged-out browser:
     shows disabled; B, never pro, sees no Link action and only Settings ›
     Pro.
 16. B, never pro: the network panel shows no request to `mb.direct` through
-    sign-in, opening Settings › Pro, a full sync and a chat join.
+    sign-in, opening Settings › Pro, a full sync and a chat join. The silent
+    question goes to `login.microsoftonline.com` only.
 17. A deletes a linked drop in OneDrive on the web: the link is gone after
     A's next sync pass on any device.
 18. A taps "Delete all my links": every link answers `410`, their OneDrive
@@ -1080,6 +1090,10 @@ Two personal accounts A (pro) and B, plus a logged-out browser:
     OneDrive URL fails logged out. Removing B removes the invite. Two of
     A's devices changing one link's access at once: the second is told it
     changed and shown the first's change.
+26. A signs in on a device or browser that never had Pro: the link buttons
+    are there within seconds, with nothing tapped and no Microsoft screen.
+    (Only a real account shows whether Microsoft gives that token silently.
+    If it doesn't, "Turn it on" is still in Settings › Pro.)
 
 ## Risks
 
@@ -1107,4 +1121,4 @@ Two personal accounts A (pro) and B, plus a logged-out browser:
 ## Open questions
 
 No product questions are open; every decision is in the table at the top.
-The spikes are done, and phases 1 to 4 are live.
+The spikes are done, and phases 1 to 5 are live.

@@ -1,11 +1,11 @@
 /**
- * The Milkbox API: entitlement, redeem, erase, and admin: codes and
- * takedown (short links are in links.ts). Every route here has already passed CORS and
- * creator-token validation.
+ * The Milkbox API: entitlement, redeem, erase, personal domains, and admin:
+ * codes and takedown (short links are in links.ts). Every route here has
+ * already passed CORS and creator-token validation.
  */
 
 import { canonicalCode, displayCode, hashCode, newCodeBody, ulid } from './codes';
-import { bareHost, disableDomainStatement, domainOf, type OwnDomain } from './domains';
+import { bareHost, checkDomain, disableDomainStatement, domainOf, type OwnDomain } from './domains';
 import { HttpError, json, noContent, readJsonObject } from './http';
 import type { Creator } from './jwt';
 import {
@@ -37,8 +37,8 @@ async function accountView(env: Env, oid: string): Promise<Entitlement & { domai
 
 /**
  * GET /api/me — what this account is. Read-only: an account row is written
- * only when there's something to keep (a redeemed or minted code, or a
- * link), so a device that merely checks never re-creates data the owner
+ * only when there's something to keep (a redeemed or minted code, a link or
+ * a domain), so a device that merely checks never re-creates data the owner
  * deleted.
  */
 export async function getMe(env: Env, creator: Creator): Promise<Response> {
@@ -137,6 +137,41 @@ export async function redeem(request: Request, env: Env, creator: Creator): Prom
   }
   if (changes !== 1) throw new HttpError(409, 'code-used');
   await touchAccount(env, creator);
+  return json(await accountView(env, creator.oid));
+}
+
+// ─── personal domain ───
+
+/**
+ * PUT /api/domain { host } — connect a domain to the caller's account, for
+ * its short links → the account, as /api/me. Admins only, with no proof
+ * asked: the domain's route to this Worker is set up in the Cloudflare
+ * account it runs in, which is theirs. One per account, and one account per
+ * domain. Connecting the one that's already connected changes nothing, a
+ * takedown included.
+ */
+export async function connectDomain(request: Request, env: Env, creator: Creator): Promise<Response> {
+  requireAdmin(env, creator);
+  const host = checkDomain(env, (await readJsonObject(request)).host);
+  // Both rules are unique indexes, so two requests at once can't break them.
+  await env.DB.prepare(
+    'INSERT INTO domains (host, owner, created_at, verified_at) VALUES (?1, ?2, ?3, ?3) ON CONFLICT DO NOTHING',
+  )
+    .bind(host, creator.oid, Date.now())
+    .run();
+  const domain = await domainOf(env, creator.oid);
+  if (domain?.host !== host) throw new HttpError(409, domain ? 'domain-exists' : 'domain-taken');
+  await touchAccount(env, creator);
+  return json(await accountView(env, creator.oid));
+}
+
+/**
+ * DELETE /api/domain — disconnect the caller's domain → the account, as
+ * /api/me. Pro or not. Its links keep `host`, so they stop opening there,
+ * carry on at mb.direct, and open there again if it's connected again.
+ */
+export async function disconnectDomain(env: Env, creator: Creator): Promise<Response> {
+  await env.DB.prepare('DELETE FROM domains WHERE owner = ?1').bind(creator.oid).run();
   return json(await accountView(env, creator.oid));
 }
 

@@ -5,6 +5,8 @@ import {
   type AuthenticationResult,
   InteractionRequiredAuthError,
   BrowserAuthError,
+  CacheLookupPolicy,
+  AuthError,
 } from '@azure/msal-browser';
 import { backupMsalCache, clearMsalCacheBackup } from './msal-cache-backup';
 import { CLIENT_ID, ACCOUNT_HINT_KEY, LINKS_SCOPE } from './auth-config';
@@ -30,7 +32,8 @@ const msalConfig: Configuration = {
  * Pro short link to a file (createLink on the file); solo users who do
  * neither never see the broader prompt. Milkbox Pro adds the links tier: a token for
  * Milkbox's own link service at mb.direct (not Graph), consented only when
- * the user enters an upgrade code or turns Pro on.
+ * the user enters an upgrade code or turns Pro on. Microsoft remembers that
+ * for the account, so its other devices get the token without asking again.
  */
 const BASE_SCOPES = ['Files.ReadWrite.AppFolder', 'User.Read', 'offline_access'];
 const SHARE_SCOPES = ['Files.ReadWrite', 'User.Read', 'offline_access'];
@@ -376,6 +379,34 @@ async function hasConsent(tier: ConsentTier): Promise<boolean> {
 
 export const hasShareConsent = (): Promise<boolean> => hasConsent('share');
 export const hasLinksConsent = (): Promise<boolean> => hasConsent('links');
+
+/**
+ * Whether the account has allowed the links tier already, on another device
+ * say: the same question for a background check nobody asked for. It shows
+ * nothing, asks Microsoft at most once, and opens no hidden iframe, which
+ * could hold things up for seconds. Throws when Microsoft couldn't be asked
+ * (offline), so that isn't taken for a no.
+ */
+export async function findLinksConsent(): Promise<boolean> {
+  // Renews a session that has run out, as any Graph call would, so that the
+  // answer below is about the permission.
+  await getAccessToken();
+  const account = getAccount();
+  if (!account) return false;
+  try {
+    const result = await getMsal().acquireTokenSilent({
+      scopes: LINKS_SCOPES,
+      account,
+      cacheLookupPolicy: CacheLookupPolicy.AccessTokenAndRefreshToken,
+    });
+    if (!result.fromCache) backupMsalCache().catch(() => {});
+    return Boolean(result.accessToken);
+  } catch (err) {
+    if (err instanceof InteractionRequiredAuthError) return false;
+    if (err instanceof AuthError && err.errorCode === 'invalid_grant') return false;
+    throw err;
+  }
+}
 
 /**
  * Start the interactive consent round-trip for a consent tier. The caller

@@ -373,7 +373,8 @@ async function enterApp(app: HTMLElement): Promise<void> {
   // A delete the last session left backing off is not made to wait out the
   // rest of it: the app starting is as good a moment as coming back to it.
   void coordinator.retryDeferredDeletes();
-  // Milkbox Pro: a no-op (no request at all) unless Pro was turned on here.
+  // Milkbox Pro: on here if the account turned it on, on any device. For one
+  // that never did, this asks Microsoft now and then, and mb.direct nothing.
   void refreshPro();
   // Short links follow their drops. Without Pro there are none to follow.
   startLinkLifecycle();

@@ -2,7 +2,8 @@
 
 Status: designed 2026-12-16; names and links already made were decided that
 day (see "Decisions"). Stage 1 was built on phase 4 as it shipped, and has
-been live since 2026-12-17.
+been live since 2026-12-17. Connecting the domain in Settings, instead of by
+hand in the database, was added right after.
 Stage 2 is only a design. Builds on
 [SHORT_LINKS_SPEC.md](SHORT_LINKS_SPEC.md), through its phase 4.
 `example.link` stands for the personal domain everywhere in this file; the
@@ -134,7 +135,8 @@ ALTER TABLE retired_codes ADD COLUMN host TEXT;  -- so a revoked link answers 41
 Like migration 0002, it has the later stage's columns from the start, so
 stage 2 adds behaviour. In stage 1 the row is typed by hand, so the `CHECK`
 refuses a host that could never match a request: a capital, a scheme, a path,
-a port or a trailing dot.
+a port or a trailing dot. (Settings now writes it, through `PUT /api/domain`,
+which checks the same and more.)
 
 **Lookup on a personal domain.** The isolation is part of the query: the link
 must be on this host, and the host must be proven and belong to the link's
@@ -197,14 +199,16 @@ Stage 1:
 | `POST /api/links` | Takes an optional `host`. It must be the caller's active domain, or `409 domain-inactive` (`400 bad-host` if it isn't text). Without it the link is on `mb.direct` only, so older apps behave as before. |
 | `GET /api/links` and other link answers | Add `host`: the domain the link is on if that domain is working, otherwise `null`. The app shows `host ?? 'mb.direct'` and needs no logic of its own. |
 | `DELETE /api/me` | Also deletes the account's `domains` row, in the same transaction. |
+| `PUT /api/domain` `{ host }` | Connect a domain to the caller's account → the same body as `/api/me`. Admins only (`403 forbidden`), so it asks for no proof. `400 bad-domain` for anything but the name of a domain of one's own: no scheme, port or path, no IP address, nothing at or under `mb.direct`, `stuntcamp.app`, `workers.dev` or `pages.dev`. `409 domain-exists` if the account has another one, `409 domain-taken` if another account has proven this one. The one that's already connected changes nothing, a takedown included. |
+| `DELETE /api/domain` | Disconnect it → the same body. Always allowed, Pro or not. |
 
 Stage 2:
 
 | Call | Does |
 | --- | --- |
-| `PUT /api/domain` `{ host }` | Claim a domain → its state and the DNS records to add. Pro only, and one at a time: with a domain already there it's `409 domain-exists`. Counts toward the daily creates. |
+| `PUT /api/domain` `{ host }` | For any Pro user: claim a domain → its state and the DNS records to add. Counts toward the daily creates. An admin's own is still connected at once. |
 | `POST /api/domain/check` | Look at DNS and Cloudflare now → the state. Uses the names limiter. |
-| `DELETE /api/domain` | Remove it. Always allowed, Pro or not. |
+| `DELETE /api/domain` | Also removes Cloudflare's hostname. It must keep a takedown, or deleting and claiming again would undo one. |
 | `GET /api/admin/domains` | Every domain, its state and its owner's name. |
 | `POST /api/admin/domains/:host/disable` `{ reason }` | Takedown: every path on the host shows the "disabled" page. |
 
@@ -227,8 +231,11 @@ Pro gains one line in stage 2, "Use your own domain".
   links use it, and they work at mb.direct too." If it's unproven or
   disabled: "Your domain, example.link, isn't working with Milkbox right
   now. Your links still work at mb.direct."
+- **Settings › Admin › Your own domain** (admins): a field and Connect, or
+  the domain and Disconnect. It takes the account from the sign-in, so no
+  link has to exist first.
 - **Delete all my links** (or my data) says the domain goes too, "until it's
-  added again". In stage 1 that means running manual step 4 again.
+  added again". An admin connects theirs again in Settings › Admin.
 
 **Stage 2 setup**, in the same place:
 
@@ -248,7 +255,7 @@ link on the domain, make it another one.
 ## Ownership and lifecycle
 
 **Stage 1:** the proof is that you attached the domain in your own
-Cloudflare account and wrote the row yourself.
+Cloudflare account, which is also the Worker's. Only an admin can connect one.
 
 **Stage 2:**
 
@@ -352,7 +359,9 @@ App:
   validated; `shortUrlFor(link)`.
 - `link-sheet.ts`: the menu. `settings-pro.ts`: the status line.
 
-There's no setup screen: you add the row once by hand.
+At first there was no setup screen: the row was added by hand, through a
+link of the account's, so there had to be one. `PUT` and `DELETE /api/domain`
+and Settings › Admin replaced that.
 
 **Compatibility.** The app that's live ignores the new fields, makes links
 without `host`, and shows every link's `mb.direct` address, which works. A
@@ -368,7 +377,14 @@ cron leaves it alone).
 
 In between, a friend's domain can be added by hand, once Cloudflare for SaaS
 is on (stage 2's manual steps 1 to 3): one custom hostname in the dashboard
-and one row. That's also the cheapest way to run the trial below.
+and one row. That's also the cheapest way to run the trial below. The code
+they redeemed finds their account, so they need no link either:
+
+```sql
+INSERT INTO domains (host, owner, created_at, verified_at)
+SELECT 'example.link', redeemed_by, unixepoch() * 1000, unixepoch() * 1000
+FROM upgrade_codes WHERE code_last4 = '4HWD' AND redeemed_by IS NOT NULL AND revoked_at IS NULL;
+```
 
 ### With phases 4 and 5
 
@@ -403,22 +419,10 @@ it first, every Milkbox user's links would open on it.
    answers "Nothing here", with the domain's name in the tab. If one of your
    `mb.direct` codes opens there instead, the old Worker is still running:
    delete the route and go back to step 1.
-4. **D1 › milkbox-links › Console.** Use the code of any link you've made;
-   this finds your account without handling its id:
-
-   ```sql
-   INSERT INTO domains (host, owner, created_at, verified_at)
-   SELECT 'example.link', owner, unixepoch() * 1000, unixepoch() * 1000
-   FROM links WHERE code = 'your-code';
-   ```
-
-   It should say one row was written. None means the code is wrong, and a
-   `CHECK` error means the domain isn't typed as above. This only records the
-   domain. The link you name, and every other link already made, stays on
-   `mb.direct` only. `https://example.link/` now shows its home page.
-
-5. Move the app's pin as usual, and reload Milkbox. Settings › Pro shows the
-   domain.
+4. **Milkbox › Settings › Admin › Your own domain:** type `example.link` and
+   tap Connect. You need no link first, and every link already made stays on
+   `mb.direct` only. Settings › Pro shows the domain, and
+   `https://example.link/` now shows its home page.
 
 Azure: nothing. GitHub's deploy token: nothing, because the deploy never
 touches the second zone.
@@ -426,9 +430,9 @@ touches the second zone.
 **Rolling back** to a Worker from before stage 1 means deleting the route
 first, for the same reason as the order above.
 
-**Taking the domain away** is deleting its row (`DELETE FROM domains WHERE
-host = 'example.link'`), then the route. The links keep working at
-`mb.direct`, and open on the domain again if it's put back.
+**Taking the domain away** is Disconnect, in the same place, then deleting
+the route. The links keep working at `mb.direct`, and open on the domain
+again if it's put back.
 
 ### Stage 2, once
 
@@ -533,12 +537,18 @@ and Share on a phone.
 7. A URL drop pointing at `example.link/…` is refused.
 8. The app that's live now still lists, makes and revokes links against the
    new Worker.
-9. Deploy the Worker again: `example.link` still answers.
-10. Deleting the `domains` row makes `example.link` answer `404`, and the app
+9. Deploy the Worker again: `example.link` still answers. (It does: checked
+   in production on 2026-12-17.)
+10. Disconnecting the domain makes `example.link` answer `404`, and the app
     shows `mb.direct` addresses after its next refresh.
 11. Names are one set: one taken on `mb.direct` is refused with either
     address selected, and so is a 2-character name.
 12. `git grep` finds the real domain nowhere.
+
+Connecting in Settings was run the same day in Edge, against the same Worker
+with all six migrations: an account with no links connects a domain, its next
+link is on it, and it can be disconnected, erased with everything else and
+connected again, still with no link. The refusals in "API" were checked too.
 
 To see the personal site locally without any DNS, add a `domains` row to the
 local D1 (`npx wrangler d1 execute milkbox-links --local --command "…"`) and

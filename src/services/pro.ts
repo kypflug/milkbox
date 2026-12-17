@@ -1,22 +1,26 @@
 /**
  * Milkbox Pro entitlement, cached in IndexedDB settings.
  *
- * The record exists only once the user has turned Pro on in this account on
- * this device (entered a code, or tapped "Turn it on"). An account without it
- * makes no request to mb.direct, ever: refreshPro() returns at once, and
- * drawing Settings › Pro reads only this cache.
+ * An account turns Pro on once: it enters a code, or taps "Turn it on". Only
+ * those two actions ask for consent for the links tier, through the same
+ * pending-action → redirect → resume round-trip as shared chats (iOS
+ * standalone: the in-app sheet, recovered on visibilitychange).
  *
- * Consent for the links tier is asked only from those two actions, through
- * the same pending-action → redirect → resume round-trip as shared chats
- * (iOS standalone: the in-app sheet, recovered on visibilitychange).
+ * Its other devices then turn Pro on by themselves. A device with no record
+ * asks Microsoft, showing nothing, whether the account has given that
+ * consent (findPro), and only if it has does it ask mb.direct. So an account
+ * that never turned Pro on makes no request to mb.direct, ever, and drawing
+ * Settings › Pro reads only this cache.
  */
 
-import { ConsentRequiredError, hasLinksConsent, initAuth, requestLinksConsent } from './auth';
+import { ConsentRequiredError, findLinksConsent, hasLinksConsent, initAuth, requestLinksConsent } from './auth';
 import { getSetting, putSetting } from './db';
 import {
+  deleteDomain,
   deleteMyData,
   fetchProStatus,
   LinksHttpError,
+  putDomain,
   redeemCode,
   validateProStatus,
   type ProStatus,
@@ -26,8 +30,12 @@ import { clearPendingAction, getPendingAction, setPendingAction, type PendingAct
 import { showToast } from '../components/toast';
 
 const PRO_KEY = 'milkbox:pro';
+/** When Microsoft last said this account hasn't given the links consent. */
+const ASKED_KEY = 'milkbox:pro-asked';
 /** Focus refreshes at most this often. */
 const REFRESH_FLOOR_MS = 5 * 60_000;
+/** A no from Microsoft holds this long, except in Settings: most accounts never turn Pro on. */
+const ASK_FLOOR_MS = 6 * 60 * 60_000;
 
 export interface ProRecord {
   status: ProStatus;
@@ -50,7 +58,7 @@ function notify(): void {
   for (const listener of listeners) listener();
 }
 
-/** The cached record, or null when Pro was never turned on here. */
+/** The cached record, or null when Pro isn't on here. */
 export async function getProRecord(): Promise<ProRecord | null> {
   const raw = await getSetting<unknown>(PRO_KEY);
   if (!raw || typeof raw !== 'object') return null;
@@ -89,15 +97,43 @@ function refreshMayWrite(started: number): boolean {
 }
 
 /**
- * Re-read the entitlement from mb.direct — only for an account that turned
- * Pro on. Network failures keep the cached record.
+ * No record on this device: turn Pro on if the account already has it on
+ * elsewhere, with nothing to tap. Pro or not, what mb.direct says is kept,
+ * so an account whose Pro ended can still revoke its links from here.
  */
-export function refreshPro(): Promise<ProRecord | null> {
+async function findPro(started: number, now: boolean): Promise<ProRecord | null> {
+  const asked = await getSetting<unknown>(ASKED_KEY);
+  const age = typeof asked === 'number' ? Date.now() - asked : Infinity;
+  if (!now && age >= 0 && age < ASK_FLOOR_MS) return null;
+  lastRefresh = Date.now();
+  try {
+    if (!(await findLinksConsent())) {
+      await putSetting(ASKED_KEY, Date.now());
+      return null;
+    }
+    const status = await fetchProStatus();
+    if (!refreshMayWrite(started)) return getProRecord();
+    const record: ProRecord = { status, checkedAt: Date.now() };
+    await save(record);
+    return record;
+  } catch (err) {
+    // Not a no: the next launch or focus asks again.
+    console.debug('[Pro] Check failed:', err instanceof Error ? err.message : err);
+    return null;
+  }
+}
+
+/**
+ * Re-read the entitlement from mb.direct, only for an account that turned
+ * Pro on; on a device that doesn't know of it yet, find out (`now`: even if
+ * it asked lately). Network failures keep the cached record.
+ */
+export function refreshPro({ now = false } = {}): Promise<ProRecord | null> {
   refreshing ??= (async () => {
     try {
       const started = epoch;
       const current = await getProRecord();
-      if (!current) return null;
+      if (!current) return await findPro(started, now);
       lastRefresh = Date.now();
       try {
         const status = await fetchProStatus();
@@ -148,6 +184,12 @@ export function describeProError(err: unknown): string {
         return 'This account can’t do that.';
       case 'not-found':
         return 'There’s nothing there. Check it and try again.';
+      case 'bad-domain':
+        return 'Milkbox can’t use that domain. Enter just its name, like example.link.';
+      case 'domain-exists':
+        return 'This account already has a domain. Disconnect that one first.';
+      case 'domain-taken':
+        return 'Another account is using that domain.';
       default:
         return `mb.direct couldn’t do that (error ${err.status}). Try again.`;
     }
@@ -156,11 +198,12 @@ export function describeProError(err: unknown): string {
   return 'Couldn’t reach mb.direct. Check your connection and try again.';
 }
 
-async function activate(code?: string): Promise<ProRecord> {
+/** Save the status a call brings back, over any refresh that's under way. */
+async function saveFrom(call: () => Promise<ProStatus>): Promise<ProRecord> {
   epoch++;
   activating++;
   try {
-    const status = code ? await redeemCode(code) : await fetchProStatus();
+    const status = await call();
     const record: ProRecord = { status, checkedAt: Date.now() };
     await save(record);
     return record;
@@ -168,6 +211,20 @@ async function activate(code?: string): Promise<ProRecord> {
     activating--;
     epoch++;
   }
+}
+
+function activate(code?: string): Promise<ProRecord> {
+  return saveFrom(() => (code ? redeemCode(code) : fetchProStatus()));
+}
+
+/** Connect a domain to this account, for its short links (admins only). */
+export async function connectDomain(host: string): Promise<void> {
+  await saveFrom(() => putDomain(host));
+}
+
+/** Disconnect the account's domain. Its links carry on at mb.direct. */
+export async function disconnectDomain(): Promise<void> {
+  await saveFrom(deleteDomain);
 }
 
 async function beginLinksConsent(action: ProAction): Promise<void> {

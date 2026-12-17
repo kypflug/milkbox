@@ -11,7 +11,18 @@
  * personal: no tokens, emails, codes, account ids or IPs.
  */
 
-import { deleteMe, disableLink, getMe, listCodes, mintCode, pruneRedeemAttempts, redeem, revokeCode } from './api';
+import {
+  connectDomain,
+  deleteMe,
+  disableLink,
+  disconnectDomain,
+  getMe,
+  listCodes,
+  mintCode,
+  pruneRedeemAttempts,
+  redeem,
+  revokeCode,
+} from './api';
 import { bareHost, isOpenDomain, isServiceHost } from './domains';
 import { corsHeaders, errorJson, HttpError, noContent, page, redirect, text, withHeaders } from './http';
 import { bearer, verifyCreatorToken } from './jwt';
@@ -56,6 +67,11 @@ async function route(request: Request, env: Env, path: string): Promise<Response
   }
   if (path === '/api/redeem') {
     if (method === 'POST') return redeem(request, env, creator);
+    throw new HttpError(405, 'method-not-allowed');
+  }
+  if (path === '/api/domain') {
+    if (method === 'PUT') return connectDomain(request, env, creator);
+    if (method === 'DELETE') return disconnectDomain(env, creator);
     throw new HttpError(405, 'method-not-allowed');
   }
   if (path === '/api/links') {

@@ -183,6 +183,19 @@ export async function redeemCode(code: string): Promise<ProStatus> {
 }
 
 /**
+ * Connect a domain to this account, for its short links (admins only) → the
+ * account's new status. Its route to the service has to be set up already.
+ */
+export async function putDomain(host: string): Promise<ProStatus> {
+  return validateProStatus(await linksFetch('/api/domain', { method: 'PUT', body: { host } }));
+}
+
+/** Disconnect the account's domain → its new status. The links carry on at mb.direct. */
+export async function deleteDomain(): Promise<ProStatus> {
+  return validateProStatus(await linksFetch('/api/domain', { method: 'DELETE' }));
+}
+
+/**
  * Erase what mb.direct keeps for this account → the account's releases,
  * now every OneDrive permission Milkbox made for its links: they stay
  * listed until this app confirms each is gone (at most 30 days). `release=1`

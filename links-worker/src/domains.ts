@@ -6,8 +6,8 @@
  * its code there and learn whose it is.
  *
  * A domain counts only while its row is proven (`verified_at`) and not taken
- * down (`disabled_at`). Stage 1: the row is written by hand, for a domain in
- * the same Cloudflare account as the Worker.
+ * down (`disabled_at`). Stage 1: an admin connects one by name, for a domain
+ * in the same Cloudflare account as the Worker, so nothing asks for proof.
  */
 
 import { HttpError } from './http';
@@ -25,6 +25,22 @@ export function bareHost(host: string): string {
 export function isServiceHost(env: Env, hostname: string): boolean {
   const host = bareHost(hostname);
   return host === 'mb.direct' || host === bareHost(new URL(env.SITE_ORIGIN).hostname);
+}
+
+/** At least two labels, the last one not a number (so not an IP address), in ASCII: an international name as xn--…. */
+const DOMAIN = /^(?=.{4,253}$)(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z](?:[a-z0-9-]{0,61}[a-z0-9])$/;
+/** Nobody's own: the service's and the app's, and where anyone can have a name. Nor is anything under them. */
+const NOT_OWN = ['mb.direct', 'stuntcamp.app', 'workers.dev', 'pages.dev'];
+
+/** The domain an account asks to connect, as stored: just a name, with no scheme, port or path. */
+export function checkDomain(env: Env, value: unknown): string {
+  if (typeof value !== 'string' || /[/?#@:\\]/.test(value) || !URL.canParse(`https://${value}`)) {
+    throw new HttpError(400, 'bad-domain');
+  }
+  const host = bareHost(new URL(`https://${value}`).hostname);
+  if (!DOMAIN.test(host) || isServiceHost(env, host)) throw new HttpError(400, 'bad-domain');
+  if (NOT_OWN.some(taken => host === taken || host.endsWith(`.${taken}`))) throw new HttpError(400, 'bad-domain');
+  return host;
 }
 
 /** SQL: a `domains` row that counts. */
