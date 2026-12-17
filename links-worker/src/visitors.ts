@@ -3,15 +3,16 @@
  * sign-in on the short domain"). Visitors sign in to "Milkbox Links", an app
  * registration with no API permissions, through the consumers endpoint, so
  * only personal Microsoft accounts. Microsoft posts an ID token back
- * (form_post); the Worker checks it and keeps only the account's address and
- * id, in a cookie it signs. Nothing about a visitor is stored here.
+ * (form_post); the Worker checks it and keeps only the account's address, and
+ * its id if the token has one, in a cookie it signs. Nothing about a visitor
+ * is stored here.
  *
  * Two cookies, both HMAC-signed with SESSION_KEY, each under its own purpose
  * so neither passes for the other:
  * - `mb_a`, for one sign-in: its state, nonce and where to go after. Ten
  *   minutes, sent only to /auth/callback. SameSite=None, because Microsoft's
  *   page posts it there from another site.
- * - `mb_s`, the session: the address and account id. Twelve hours,
+ * - `mb_s`, the session: the address and any account id. Twelve hours,
  *   SameSite=Lax, so it comes with the visitor's own clicks on a link.
  */
 
@@ -115,7 +116,7 @@ export async function readSession(request: Request, env: Env): Promise<Visitor |
   const payload = await unseal(env, 'session', readCookie(request, SESSION_COOKIE));
   if (!payload) return null;
   const { email, oid } = payload;
-  if (typeof oid !== 'string' || !/^[0-9a-f-]{36}$/.test(oid)) return null;
+  if (oid !== null && (typeof oid !== 'string' || !/^[0-9a-f-]{36}$/.test(oid))) return null;
   if (email !== null && (typeof email !== 'string' || email.length > MAX_EMAIL || !EMAIL.test(email))) return null;
   return { email, oid };
 }
@@ -141,9 +142,10 @@ function seeOther(location: string, cookies: string[] = []): Response {
 }
 
 /**
- * GET /auth/start?next=/<code>[&switch=1] — off to Microsoft. `switch` asks
- * Microsoft to offer other accounts (`prompt=select_account`), for "Use
- * another account".
+ * GET /auth/start?next=/<code>[&switch=1][&owner=1] — off to Microsoft.
+ * `switch` asks Microsoft to offer other accounts (`prompt=select_account`),
+ * for "Use another account". `owner` asks for the account id too, for "Sign
+ * in as its owner".
  */
 export async function startSignIn(request: Request, env: Env): Promise<Response> {
   const url = new URL(request.url);
@@ -157,8 +159,10 @@ export async function startSignIn(request: Request, env: Env): Promise<Response>
     response_type: 'id_token',
     response_mode: 'form_post',
     redirect_uri: callbackUrl(env),
-    // `email` without `profile`: the consent screen asks only for that (S4).
-    scope: 'openid email',
+    // `email` without `profile`, so the consent screen asks people for no
+    // more than their address. Microsoft then leaves out the account id,
+    // which only a link's owner needs.
+    scope: url.searchParams.get('owner') === '1' ? 'openid profile email' : 'openid email',
     state,
     nonce,
     ...(url.searchParams.get('switch') === '1' ? { prompt: 'select_account' } : {}),
@@ -170,8 +174,8 @@ export async function startSignIn(request: Request, env: Env): Promise<Response>
 
 const CLEAR_AUTH = setCookie(AUTH_COOKIE, '', `${AUTH_ATTRS}; Max-Age=0`);
 
-function failed(next: string, status = 400): Response {
-  const response = page(signInErrorPage(next), status);
+function failed(next: string, reason: string, status = 400): Response {
+  const response = page(signInErrorPage(next, reason), status);
   response.headers.append('Set-Cookie', CLEAR_AUTH);
   return response;
 }
@@ -184,27 +188,28 @@ function failed(next: string, status = 400): Response {
  */
 export async function finishSignIn(request: Request, env: Env): Promise<Response> {
   const type = request.headers.get('Content-Type') ?? '';
-  if (!type.toLowerCase().startsWith('application/x-www-form-urlencoded')) return failed('/');
+  if (!type.toLowerCase().startsWith('application/x-www-form-urlencoded')) return failed('/', 'form');
   let form: URLSearchParams;
   try {
     form = new URLSearchParams(await readBodyText(request, CALLBACK_BODY_MAX));
   } catch (err) {
-    if (err instanceof HttpError) return failed('/', err.status);
+    if (err instanceof HttpError) return failed('/', 'form', err.status);
     throw err;
   }
   const auth = await unseal(env, 'auth', readCookie(request, AUTH_COOKIE));
   const next = safeNext(typeof auth?.next === 'string' ? auth.next : null);
   // No sign-in of this browser's, or one that took too long: start again.
-  if (!auth || typeof auth.state !== 'string' || typeof auth.nonce !== 'string') return failed(next);
-  if (form.get('state') !== auth.state) return failed(next);
-  if (form.has('error')) return failed(next);
+  if (!auth || typeof auth.state !== 'string' || typeof auth.nonce !== 'string') return failed(next, 'expired');
+  if (form.get('state') !== auth.state) return failed(next, 'state');
+  const error = form.get('error');
+  if (error !== null) return failed(next, /^[a-z_]{1,40}$/.test(error) ? `microsoft-${error}` : 'microsoft');
   const token = form.get('id_token');
-  if (!token || token.length > 16_384) return failed(next);
+  if (!token || token.length > 16_384) return failed(next, 'no-token');
   let visitor: Visitor;
   try {
     visitor = await verifyVisitorToken(token, env, auth.nonce);
   } catch (err) {
-    if (err instanceof HttpError && err.status === 401) return failed(next);
+    if (err instanceof HttpError && err.status === 401) return failed(next, 'token');
     throw err;
   }
   const session = await seal(env, 'session', {

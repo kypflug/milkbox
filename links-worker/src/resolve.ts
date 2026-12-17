@@ -9,6 +9,7 @@
 
 import { page, redirect } from './http';
 import { DISABLED_PAGE, EXPIRED_PAGE, GONE_PAGE, NOT_FOUND_PAGE, deniedPage, filePage, gatePage, textPage, type SignedIn } from './pages';
+import type { Visitor } from './jwt';
 import { readSession } from './visitors';
 
 /**
@@ -45,8 +46,8 @@ interface Resolved {
 }
 
 /** The link's owner, or someone it names by address. */
-function mayOpen(row: Resolved, visitor: { email: string | null; oid: string }): boolean {
-  if (visitor.oid === row.owner) return true;
+function mayOpen(row: Resolved, visitor: Visitor): boolean {
+  if (visitor.oid !== null && visitor.oid === row.owner) return true;
   if (!visitor.email || !row.allowed_emails) return false;
   try {
     const named: unknown = JSON.parse(row.allowed_emails);
@@ -75,7 +76,7 @@ export async function resolve(request: Request, env: Env, ctx: ExecutionContext,
   if (row.visibility === 'private') {
     const visitor = await readSession(request, env);
     if (!visitor) return page(gatePage(code));
-    if (!mayOpen(row, visitor)) return page(deniedPage(code, visitor.email), 403);
+    if (!mayOpen(row, visitor)) return page(deniedPage(code, visitor), 403);
     signedIn = { email: visitor.email, code };
   }
 
