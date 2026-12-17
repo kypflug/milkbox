@@ -101,8 +101,8 @@ export async function checkLinkHost(env: Env, oid: string, value: unknown): Prom
 export function connectDomainStatements(env: Env, owner: string, host: string, now: number): D1PreparedStatement[] {
   return [
     env.DB.prepare(
-      `INSERT INTO domains (host, owner, created_at, verified_at, disabled_at, disabled_reason)
-       SELECT asked.host, ?2, ?3, ?3, kept.disabled_at, kept.disabled_reason
+      `INSERT INTO domains (host, owner, created_at, verified_at, disabled_at)
+       SELECT asked.host, ?2, ?3, ?3, kept.disabled_at
        FROM (SELECT ?1 AS host) asked LEFT JOIN domain_takedowns kept ON kept.host = asked.host
        WHERE true
        ON CONFLICT DO NOTHING`,
@@ -117,14 +117,15 @@ export function connectDomainStatements(env: Env, owner: string, host: string, n
 
 /**
  * Remove the `domains` row that meets `which` (SQL, with its values). Its
- * takedown stays, if it has one, with nothing about whose it was, so
- * removing a domain and connecting it again doesn't lift it.
+ * takedown stays, if it has one, so removing a domain and connecting it
+ * again doesn't lift it. Only the host and when: nothing about whose it was,
+ * nor the reason, which is free text and may name them.
  */
 export function removeDomainStatements(env: Env, which: string, values: Array<string | number>): D1PreparedStatement[] {
   return [
     env.DB.prepare(
-      `INSERT OR REPLACE INTO domain_takedowns (host, disabled_at, disabled_reason)
-       SELECT host, disabled_at, disabled_reason FROM domains WHERE disabled_at IS NOT NULL AND ${which}`,
+      `INSERT OR REPLACE INTO domain_takedowns (host, disabled_at)
+       SELECT host, disabled_at FROM domains WHERE disabled_at IS NOT NULL AND ${which}`,
     ).bind(...values),
     env.DB.prepare(`DELETE FROM domains WHERE ${which}`).bind(...values),
   ];

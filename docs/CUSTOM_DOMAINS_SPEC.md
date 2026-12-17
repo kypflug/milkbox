@@ -138,15 +138,15 @@ connection, so that removing a domain doesn't lift it:
 ```sql
 CREATE TABLE domain_takedowns (
   host             TEXT PRIMARY KEY,
-  disabled_at      INTEGER NOT NULL,
-  disabled_reason  TEXT
+  disabled_at      INTEGER NOT NULL
 );
 ```
 
 A disabled domain's row moves here when it's disconnected or its account is
-erased, with nothing about whose it was. Connecting the domain again, by
-anyone, moves it back, still disabled. Only an admin lifts it: "Undoing a
-takedown" in SHORT_LINKS_SPEC.md.
+erased, with nothing about whose it was. The reason is dropped, since it's
+free text and may name them. Connecting the domain again, by anyone, moves it
+back, still disabled. Only an admin lifts it: "Undoing a takedown" in
+SHORT_LINKS_SPEC.md.
 
 Like migration 0002, 0005 has the later stage's columns from the start, so
 stage 2 adds behaviour. In stage 1 the row is typed by hand, so the `CHECK`
