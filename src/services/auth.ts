@@ -383,22 +383,20 @@ export const hasLinksConsent = (): Promise<boolean> => hasConsent('links');
 /**
  * Whether the account has allowed the links tier already, on another device
  * say: the same question for a background check nobody asked for. It shows
- * nothing, asks Microsoft at most once, and opens no hidden iframe, which
- * could hold things up for seconds. Throws when Microsoft couldn't be asked
- * (offline), so that isn't taken for a no.
+ * nothing, never redirects, and opens no hidden iframe, which could hold
+ * things up for seconds. Throws when it couldn't find out (offline, or the
+ * session has run out), so that isn't taken for a no.
  */
 export async function findLinksConsent(): Promise<boolean> {
-  // Renews a session that has run out, as any Graph call would, so that the
-  // answer below is about the permission.
-  await getAccessToken();
+  const msal = getMsal();
   const account = getAccount();
   if (!account) return false;
+  const quietly = { account, cacheLookupPolicy: CacheLookupPolicy.AccessTokenAndRefreshToken };
+  // The session first, so that the answer below is about the permission. If
+  // it has run out, this throws, and the app's next Graph call renews it.
+  await msal.acquireTokenSilent({ ...quietly, scopes: BASE_SCOPES });
   try {
-    const result = await getMsal().acquireTokenSilent({
-      scopes: LINKS_SCOPES,
-      account,
-      cacheLookupPolicy: CacheLookupPolicy.AccessTokenAndRefreshToken,
-    });
+    const result = await msal.acquireTokenSilent({ ...quietly, scopes: LINKS_SCOPES });
     if (!result.fromCache) backupMsalCache().catch(() => {});
     return Boolean(result.accessToken);
   } catch (err) {
