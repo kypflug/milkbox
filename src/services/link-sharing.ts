@@ -282,17 +282,27 @@ async function createSharingLink(
  * app made.
  */
 async function permissionIdsOn(base: string): Promise<Set<string>> {
-  const ids = new Set<string>();
-  let url: string | null = `${base}/permissions?$select=id`;
+  return new Set((await permissionsOn(base, '?$select=id')).map(permission => permission.id));
+}
+
+interface ListedPermission {
+  id: string;
+  link?: { scope?: unknown; type?: unknown } | null;
+  inheritedFrom?: unknown;
+}
+
+async function permissionsOn(base: string, query = ''): Promise<ListedPermission[]> {
+  const listed: ListedPermission[] = [];
+  let url: string | null = `${base}/permissions${query}`;
   // A file has a handful; the pages are a guard, not an expectation.
   for (let page = 0; url && page < 10; page++) {
     const res = await graphFetch(url, undefined, 'share');
     const data = (await res.json()) as { value?: unknown; '@odata.nextLink'?: unknown } | null;
     if (!Array.isArray(data?.value)) throw new OneDriveAnswerError('OneDrive returned an unexpected permissions page');
-    for (const permission of data.value as Array<{ id?: unknown } | null>) {
+    for (const permission of data.value as Array<(Omit<ListedPermission, 'id'> & { id?: unknown }) | null>) {
       const id = permission?.id;
       if (typeof id !== 'string' || !id) throw new OneDriveAnswerError('OneDrive returned a permission without an id');
-      ids.add(id);
+      listed.push({ ...permission, id });
     }
     const next = data['@odata.nextLink'] ?? null;
     if (next !== null && !(typeof next === 'string' && next.startsWith(`${GRAPH_BASE}/`))) {
@@ -301,7 +311,7 @@ async function permissionIdsOn(base: string): Promise<Set<string>> {
     url = next;
   }
   if (url) throw new OneDriveAnswerError('The file has too many permissions to list');
-  return ids;
+  return listed;
 }
 
 /**
@@ -400,6 +410,27 @@ async function removeEach(releases: ReleasedPermission[]): Promise<ReleasedPermi
     }
   }
   return done;
+}
+
+/**
+ * The host, after removing a member from a chat: take the "anyone" view and
+ * embed links off one of that member's files. The member made them, for
+ * their own short links or by hand, and can't reach the file to remove them
+ * any more. What the file inherits from the chat stays, as do invites. The
+ * file is found by its path, as everywhere here; one that's gone is done.
+ */
+export async function removeAnyoneLinks(scopeId: string, path: string): Promise<void> {
+  try {
+    const { driveId, root } = await placeFor(scopeId);
+    const { itemId } = await resolveFile(root, path);
+    for (const { id, link, inheritedFrom } of await permissionsOn(itemUrl(driveId, itemId))) {
+      if (inheritedFrom || link?.scope !== 'anonymous' || (link.type !== 'view' && link.type !== 'embed')) continue;
+      await removePermission({ scopeId, driveId, itemId, permissionId: id });
+    }
+  } catch (err) {
+    if (err instanceof FileGoneError || isGoneError(err)) return;
+    throw err;
+  }
 }
 
 // ─── inside the lock ───

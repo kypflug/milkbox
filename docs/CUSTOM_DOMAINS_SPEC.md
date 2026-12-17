@@ -1,8 +1,8 @@
 # Spec: your own domain for short links (Milkbox Pro)
 
 Status: designed 2026-12-16; names and links already made were decided that
-day (see "Decisions"). Stage 1 was built on 2026-12-17, on phase 4 as it
-shipped, and isn't deployed yet: it needs the steps under "Manual steps".
+day (see "Decisions"). Stage 1 was built on phase 4 as it shipped, and has
+been live since 2026-12-17.
 Stage 2 is only a design. Builds on
 [SHORT_LINKS_SPEC.md](SHORT_LINKS_SPEC.md), through its phase 4.
 `example.link` stands for the personal domain everywhere in this file; the
@@ -273,7 +273,7 @@ Cloudflare account and wrote the row yourself.
 | Owner removes it | Row deleted, Cloudflare hostname deleted. |
 | Account erased | As above, and every link is retired. |
 | Admin disables the domain | Every path there shows "disabled". The links still open at `mb.direct` unless they're disabled too. |
-| Admin disables all an account's links | Its domain is disabled as well. |
+| Admin disables all an account's links | Its domain is disabled as well (built in phase 5). |
 
 D1 and Cloudflare can't share a transaction, so removals go through a small
 table (`domain_removals`: Cloudflare's hostname id and a time, no account)
@@ -322,7 +322,7 @@ serving by accident: without a `domains` row, the Worker answers `404`.
 | Link previews | Unchanged for public pages. A private link's preview comes from `mb.direct`'s gate page, so it still says only "Private link · Milkbox". |
 | Open counts | One count per link, both addresses together. A forwarded private link counts once it opens, as now. |
 | Rate limits | The Worker's limits are per account or per IP, not per host. Unchanged. `SHORT_LINKS_SPEC.md` also counts on a zone rule that limits `404`s per IP; Cloudflare counts by response status only from the Business plan up, so don't rely on it for either address. Random codes (31⁸) don't need it. |
-| Admin takedown by address (phase 5) | Accepts `https://example.link/<code>` and checks that the link is on that host. |
+| Admin takedown by address | Built in phase 5: accepts `https://example.link/<code>` and checks that the link was made for that host. |
 | "Never show who made a link" | Still true of the pages. The README and review rules should add that a personal domain is itself a hint, chosen by the owner. |
 | What the service may hold | `SHORT_LINKS_SPEC.md`, the review rules, the README and Settings › About add "your domain". |
 

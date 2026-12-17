@@ -19,6 +19,13 @@
   name/size/type, named emails and open counts. Never file bytes and never a
   Graph token: Graph tokens stay in the browser, and the Worker never calls
   Graph. An account that never turns Pro on makes no request to `mb.direct`.
+- A short link follows its drop, through `src/services/link-lifecycle.ts`. Two
+  rules protect links there. Only the user's own edit changes a link, sent by
+  the device that made it: an edit a sync pass brings never does, since other
+  chat members can write drop JSON. And a link is revoked for a missing drop
+  only once OneDrive has answered `404` for it (in a chat, with the chat
+  itself still answering): a revoke can't be undone, and any other failure
+  says nothing about the drop.
 - Treat Worker responses as untrusted input, validated like OneDrive JSON.
   In the Worker, treat every request as hostile: every `/api/*` call checks
   the links-tier token (signature, `iss`, `tid`, `aud`, `exp`, `scp`);

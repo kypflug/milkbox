@@ -2,10 +2,11 @@
  * The link sheet (Milkbox Pro): a drop's short links, and making a new one.
  *
  * Each link shows its address with Copy, Share and a QR code, who can open
- * it and how often it was opened, Access and Revoke. A new link is public
- * ("Anyone with the link") or private ("Only people I name", by address),
- * with an optional custom name checked as it's typed; Access changes that
- * choice later. An account with its own domain picks where a new link's
+ * it, how often it was opened and when it expires, Edit and Revoke. A new
+ * link is public ("Anyone with the link") or private ("Only people I name",
+ * by address), with an optional custom name checked as it's typed and an
+ * optional expiry; Edit changes who can open it and the expiry later. What
+ * it opens is the drop's to change (link-lifecycle.ts). An account with its own domain picks where a new link's
  * address is: there (it opens at mb.direct too) or at mb.direct only. Making
  * or changing a link needs a connection; nothing is queued. Everything
  * mb.direct returns is escaped before it's drawn.
@@ -35,7 +36,7 @@ import {
   type ShortLink,
 } from '../services/links-api';
 import {
-  changeLinkAccess,
+  changeLink,
   createFileLink,
   createLink,
   isLive,
@@ -55,6 +56,9 @@ import { openModal } from './chat-sheets';
 /** As the service: 3–32 of a–z, 0–9 and -, letter or digit at each end, no "--". */
 const NAME_SHAPE = /^[a-z0-9][a-z0-9-]{1,30}[a-z0-9]$/;
 const NAME_CHECK_DELAY_MS = 350;
+const DAY_MS = 86_400_000;
+/** How long a link can be given, in days, besides for good. */
+const EXPIRY_DAYS = [1, 7, 30];
 /** What comes before a link's name at mb.direct. */
 const MB_DIRECT_PREFIX = escapeHtml(shortUrlLabel({ code: '', host: null }));
 
@@ -92,6 +96,10 @@ export function describeLinkError(err: unknown): string {
         return 'This link changed on another device. Check it and try again.';
       case 'link-disabled':
         return 'This link has been disabled, so it can’t be changed.';
+      case 'link-expired':
+        return 'This link has expired, so it can’t be changed. Make a new one instead.';
+      case 'bad-expiry':
+        return 'mb.direct couldn’t use that expiry. Check this device’s date and time, then try again.';
       case 'link-frozen':
         return 'This account isn’t Pro any more, so it can’t change links.';
       case 'file-changed':
@@ -137,13 +145,23 @@ function formatDate(ts: number): string {
   return new Date(ts).toLocaleDateString(undefined, { day: 'numeric', month: 'short', year: 'numeric' });
 }
 
-/** "Opened 3 times · last 14 Dec 2026", or why it doesn't open. */
-export function linkActivity(link: ShortLink): string {
-  if (link.disabledAt !== null) return `Disabled${link.disabledReason ? `: ${link.disabledReason}` : ''}`;
-  if (!isLive(link)) return 'Expired';
+/** A date, with the time when it's less than two days off. */
+function formatExpiry(ts: number): string {
+  if (ts - Date.now() >= 2 * DAY_MS) return formatDate(ts);
+  return new Date(ts).toLocaleString(undefined, { day: 'numeric', month: 'short', hour: 'numeric', minute: '2-digit' });
+}
+
+function opensText(link: ShortLink): string {
   if (link.opens === 0) return 'Not opened yet';
   const times = link.opens === 1 ? 'Opened once' : `Opened ${link.opens.toLocaleString()} times`;
   return link.lastOpenedAt ? `${times} · last ${formatDate(link.lastOpenedAt)}` : times;
+}
+
+/** "Opened 3 times · last 14 Dec 2026 · expires 21 Dec 2026", or why it doesn't open. */
+export function linkActivity(link: ShortLink): string {
+  if (link.disabledAt !== null) return `Disabled${link.disabledReason ? `: ${link.disabledReason}` : ''}`;
+  if (!isLive(link)) return 'Expired';
+  return link.expiresAt === null ? opensText(link) : `${opensText(link)} · expires ${formatExpiry(link.expiresAt)}`;
 }
 
 /** "Anyone with the link", or how many people a private link names. */
@@ -181,20 +199,36 @@ function nameProblemText(check: NameCheck): string {
  */
 function createIntro(drop: DropMeta, named: boolean): string {
   if (drop.kind === 'file' || drop.kind === 'image') {
-    const kept = drop.text?.trim() ? 'the file’s name and caption as they are' : 'the file’s name as it is';
+    const shown = drop.text?.trim() ? 'the file’s name and caption' : 'the file’s name';
     return named
       ? `Only the people you name can open this link. Milkbox shares the file with them in OneDrive, which doesn’t
-        email them. Anyone it’s already shared with keeps their access. The link’s page keeps ${kept} now.
-        Revoking the link removes the access Milkbox added, unless another of your links uses it.`
-      : `Anyone with the link can open this file in OneDrive and download it. The link’s page keeps
-        ${kept} now. Revoking the link removes the OneDrive sharing link Milkbox added, unless another of your
-        links uses it.`;
+        email them. Anyone it’s already shared with keeps their access. The link’s page shows ${shown}.
+        When the link ends, the access Milkbox added goes too, unless another of your links uses it.
+        Deleting the drop ends the link.`
+      : `Anyone with the link can open this file in OneDrive and download it. The link’s page shows ${shown}.
+        When the link ends, the OneDrive sharing link Milkbox added goes too, unless another of your links uses it.
+        Deleting the drop ends the link.`;
   }
   const who = named
     ? 'Only the people you name can open it, once they sign in with a Microsoft account for their address.'
     : 'Anyone with the link can open it.';
-  return `${who} It keeps a copy of this drop as it is now,
-      so editing or deleting the drop won’t change it: revoke it here instead.`;
+  return `${who} It follows this drop: edit the drop and the link changes too, delete the drop and the link ends.`;
+}
+
+// ─── when it expires ───
+
+/** The choices for a new link, or for one that expires at `current` (null: never), which keeps that unless another is picked. */
+function expiryOptionsHtml(current?: number | null): string {
+  const days = EXPIRY_DAYS.map(count => `<option value="${count}">In ${count === 1 ? '1 day' : `${count} days`}</option>`).join('');
+  if (current === undefined) return `<option value="never">Never</option>${days}`;
+  const keep = `<option value="keep">${current === null ? 'Never' : escapeHtml(formatExpiry(current))}</option>`;
+  return `${keep}${days}${current === null ? '' : '<option value="never">Never</option>'}`;
+}
+
+/** The time picked, counted from now; null for never; undefined to leave it as it is. */
+function chosenExpiry(select: HTMLSelectElement): number | null | undefined {
+  if (select.value === 'keep') return undefined;
+  return select.value === 'never' ? null : Date.now() + Number(select.value) * DAY_MS;
 }
 
 // ─── who can open it ───
@@ -225,6 +259,13 @@ function accessPickerHtml(id: string): string {
       <p class="chat-modal-hint" data-people-status aria-live="polite"></p>
       <p class="chat-modal-hint">They sign in with a Microsoft account for that address to open it. You can always open your own links.</p>
     </div>`;
+}
+
+/** Whether a link is open to exactly these people already, in any order. */
+function sameAccess(link: ShortLink, access: LinkAccess): boolean {
+  if (link.visibility !== access.visibility) return false;
+  if (access.visibility === 'public') return true;
+  return access.emails.length === link.allowedEmails.length && access.emails.every(email => link.allowedEmails.includes(email));
 }
 
 interface AccessPicker {
@@ -369,14 +410,18 @@ export function showLinkSheet(drop: DropMeta, scopeId: string): void {
     <div class="chat-modal-actions" data-link-another hidden>
       <button class="chat-modal-secondary" type="button" data-action="another">Make another link</button>
     </div>
-    <form class="link-create" data-link-access-form novalidate hidden>
+    <form class="link-create" data-link-edit-form novalidate hidden>
       ${accessPickerHtml('edit')}
-      <p class="chat-modal-hint" data-access-file hidden>The OneDrive sharing Milkbox added for this link changes to match.
+      <div class="link-expiry">
+        <label class="chat-field-label" for="linkEditExpiry">Expires</label>
+        <select class="chat-field-input" id="linkEditExpiry" name="expiry"></select>
+      </div>
+      <p class="chat-modal-hint" data-edit-file hidden>The OneDrive sharing Milkbox added for this link changes to match.
         Sharing you set up in OneDrive, or that your other links use, stays.</p>
-      <p class="chat-modal-hint" data-access-offline hidden>Changing a link needs a connection.</p>
+      <p class="chat-modal-hint" data-edit-offline hidden>Changing a link needs a connection.</p>
       <div class="chat-modal-actions">
-        <button class="chat-modal-secondary" type="button" data-action="cancel-access">Cancel</button>
-        <button class="chat-modal-primary" type="submit" data-action="save-access">Save</button>
+        <button class="chat-modal-secondary" type="button" data-action="cancel-edit">Cancel</button>
+        <button class="chat-modal-primary" type="submit" data-action="save-edit">Save</button>
       </div>
     </form>
     <form class="link-create" data-link-create novalidate hidden>
@@ -390,6 +435,10 @@ export function showLinkSheet(drop: DropMeta, scopeId: string): void {
                autocomplete="off" autocapitalize="none" spellcheck="false" enterkeyhint="go" placeholder="random code">
       </div>
       <p class="chat-modal-hint" data-name-status aria-live="polite"></p>
+      <div class="link-expiry">
+        <label class="chat-field-label" for="linkNewExpiry">Expires</label>
+        <select class="chat-field-input" id="linkNewExpiry" name="expiry">${expiryOptionsHtml()}</select>
+      </div>
       <p class="chat-modal-hint" data-offline hidden>Making a link needs a connection.</p>
       <div class="chat-modal-actions">
         <button class="chat-modal-primary" type="submit" data-action="create">Create link</button>
@@ -409,21 +458,23 @@ export function showLinkSheet(drop: DropMeta, scopeId: string): void {
   const namePrefix = form.querySelector<HTMLElement>('[data-name-prefix]')!;
   const hostSelect = form.querySelector<HTMLSelectElement>('select[name="host"]')!;
   const nameStatus = form.querySelector<HTMLElement>('[data-name-status]')!;
+  const expirySelect = form.querySelector<HTMLSelectElement>('select[name="expiry"]')!;
   const offline = form.querySelector<HTMLElement>('[data-offline]')!;
   const createButton = form.querySelector<HTMLButtonElement>('[data-action="create"]')!;
   const intro = form.querySelector<HTMLElement>('[data-create-intro]')!;
-  const accessForm = body.querySelector<HTMLFormElement>('[data-link-access-form]')!;
-  const accessLegend = accessForm.querySelector<HTMLElement>('[data-legend]')!;
-  const accessFile = accessForm.querySelector<HTMLElement>('[data-access-file]')!;
-  const accessOffline = accessForm.querySelector<HTMLElement>('[data-access-offline]')!;
-  const saveButton = accessForm.querySelector<HTMLButtonElement>('[data-action="save-access"]')!;
+  const editForm = body.querySelector<HTMLFormElement>('[data-link-edit-form]')!;
+  const editLegend = editForm.querySelector<HTMLElement>('[data-legend]')!;
+  const editFile = editForm.querySelector<HTMLElement>('[data-edit-file]')!;
+  const editExpiry = editForm.querySelector<HTMLSelectElement>('select[name="expiry"]')!;
+  const editOffline = editForm.querySelector<HTMLElement>('[data-edit-offline]')!;
+  const saveButton = editForm.querySelector<HTMLButtonElement>('[data-action="save-edit"]')!;
 
   let links: ShortLink[] = [];
   /** The link the QR code is for, by code, and the address in it. */
   let qrFor: string | null = null;
   let qrUrl: string | null = null;
   let creating = false;
-  /** The link whose access is being changed, if any. */
+  /** The link being changed, if any. */
   let editing: ShortLink | null = null;
   let saving = false;
   const picker = bindAccessPicker(form, 'new', () => {
@@ -431,7 +482,7 @@ export function showLinkSheet(drop: DropMeta, scopeId: string): void {
     showNameStatus();
     updateCreate();
   });
-  const accessPicker = bindAccessPicker(accessForm, 'edit', () => updateSave());
+  const editPicker = bindAccessPicker(editForm, 'edit', () => updateSave());
   /** The custom name as last checked: its check, or null while one is due or running. */
   let nameState: { name: string; check: NameCheck | null } = { name: '', check: null };
   let checkTimer: ReturnType<typeof setTimeout> | undefined;
@@ -458,9 +509,9 @@ export function showLinkSheet(drop: DropMeta, scopeId: string): void {
           ${'share' in navigator ? `<button class="chat-modal-secondary link-row-button" type="button" data-link-action="share" data-code="${code}">Share</button>` : ''}
           <button class="chat-modal-secondary link-row-button" type="button" data-link-action="qr" data-code="${code}"
                   aria-pressed="${qrFor === link.code}">QR</button>
-          <button class="chat-modal-secondary link-row-button" type="button" data-link-action="access" data-code="${code}"
+          <button class="chat-modal-secondary link-row-button" type="button" data-link-action="edit" data-code="${code}"
                   data-created="${link.createdAt}" aria-pressed="${editing !== null && sameLink(editing, link)}"
-                  ${creating || saving ? 'disabled' : ''}>Access</button>
+                  ${creating || saving ? 'disabled' : ''}>Edit</button>
           <button class="chat-modal-danger link-row-button" type="button" data-link-action="revoke" data-code="${code}"
                   data-created="${link.createdAt}">Revoke</button>
         </div>
@@ -491,7 +542,7 @@ export function showLinkSheet(drop: DropMeta, scopeId: string): void {
     counts.hidden = links.length === 0;
     const showForm = !editing && (opts.showForm ?? links.length === 0);
     form.hidden = !showForm;
-    accessForm.hidden = !editing;
+    editForm.hidden = !editing;
     another.hidden = showForm || editing !== null || links.length === 0;
     // The editor takes the QR code's place, so it's in view.
     if (editing) void showQr(null);
@@ -545,23 +596,23 @@ export function showLinkSheet(drop: DropMeta, scopeId: string): void {
 
   function updateSave(): void {
     const online = navigator.onLine;
-    accessOffline.hidden = online;
-    const accessReady = accessPicker.value() !== null || accessPicker.hasTyped();
+    editOffline.hidden = online;
+    const accessReady = editPicker.value() !== null || editPicker.hasTyped();
     saveButton.disabled = saving || !online || !accessReady;
   }
 
   /**
    * While a create or a change is on its way, its form and every link's
-   * Access button wait for it. There's one editor, and the answer closes it,
+   * Edit button wait for it. There's one editor, and the answer closes it,
    * marks its addresses, or leaves for Microsoft's consent page: it has to be
    * the one that was sent, with nothing typed since.
    */
   function updateBusy(): void {
     form.inert = creating;
-    accessForm.inert = saving;
+    editForm.inert = saving;
     createButton.textContent = creating ? 'Creating…' : 'Create link';
     saveButton.textContent = saving ? 'Saving…' : 'Save';
-    for (const button of list.querySelectorAll<HTMLButtonElement>('[data-link-action="access"]')) {
+    for (const button of list.querySelectorAll<HTMLButtonElement>('[data-link-action="edit"]')) {
       button.disabled = creating || saving;
     }
     updateCreate();
@@ -644,7 +695,7 @@ export function showLinkSheet(drop: DropMeta, scopeId: string): void {
 
   // ─── create ───
 
-  /** Shared by create and Access: the first file link (or invite) asks Microsoft, and this sheet opens again after. */
+  /** Shared by create and Edit: the first file link (or invite) asks Microsoft, and this sheet opens again after. */
   function failed(err: unknown, picked: AccessPicker): void {
     if (err instanceof ConsentRequiredError && err.tier === 'share') {
       modal.close();
@@ -665,7 +716,8 @@ export function showLinkSheet(drop: DropMeta, scopeId: string): void {
     try {
       const name = typedName();
       const host = hostSelect.value;
-      const opts = { access, ...(name ? { name } : {}), ...(host ? { host } : {}) };
+      const expiresAt = chosenExpiry(expirySelect) ?? null;
+      const opts = { access, expiresAt, ...(name ? { name } : {}), ...(host ? { host } : {}) };
       const base = { dropId: drop.id, scopeId, ...opts };
       const link = isFile
         ? await createFileLink(drop, scopeId, opts)
@@ -678,6 +730,7 @@ export function showLinkSheet(drop: DropMeta, scopeId: string): void {
       nameStatus.textContent = '';
       picker.set({ visibility: 'public' });
       hostSelect.value = domain ?? '';
+      expirySelect.value = 'never';
       intro.textContent = createIntro(drop, false);
       qrFor = null;
       draw({ showForm: false });
@@ -698,46 +751,54 @@ export function showLinkSheet(drop: DropMeta, scopeId: string): void {
     nameInput.focus();
   });
 
-  // ─── who can open a link ───
+  // ─── change a link ───
 
-  function openAccess(link: ShortLink): void {
+  function openEditor(link: ShortLink): void {
     editing = link;
-    accessLegend.textContent = `Who can open ${shortUrlLabel(link)}?`;
-    accessFile.hidden = link.kind !== 'file';
-    accessPicker.set(link.visibility === 'private' ? { visibility: 'private', emails: link.allowedEmails } : { visibility: 'public' });
+    editLegend.textContent = `Who can open ${shortUrlLabel(link)}?`;
+    editFile.hidden = link.kind !== 'file';
+    editPicker.set(link.visibility === 'private' ? { visibility: 'private', emails: link.allowedEmails } : { visibility: 'public' });
+    editExpiry.innerHTML = expiryOptionsHtml(link.expiresAt);
     draw();
-    accessForm.scrollIntoView({ block: 'nearest' });
+    editForm.scrollIntoView({ block: 'nearest' });
   }
 
-  accessForm.querySelector('[data-action="cancel-access"]')!.addEventListener('click', () => {
+  editForm.querySelector('[data-action="cancel-edit"]')!.addEventListener('click', () => {
     editing = null;
     draw();
   });
 
-  accessForm.addEventListener('submit', async event => {
+  editForm.addEventListener('submit', async event => {
     event.preventDefault();
-    if (saveButton.disabled || !editing || !accessPicker.takeTyped()) return;
-    const access = accessPicker.value();
+    if (saveButton.disabled || !editing || !editPicker.takeTyped()) return;
+    const access = editPicker.value();
     if (!access) return;
     // As the editor showed it: a change on another device since is refused
     // (link-changed), not overwritten unseen.
     const link = editing;
+    // Only what's different: a file link's people are asked of OneDrive again, its expiry isn't.
+    const change = { access: sameAccess(link, access) ? undefined : access, expiresAt: chosenExpiry(editExpiry) };
+    if (!change.access && change.expiresAt === undefined) {
+      editing = null;
+      draw();
+      return;
+    }
     saving = true;
     updateBusy();
     try {
-      const changed = await changeLinkAccess(link, drop, access);
+      const changed = await changeLink(link, drop, change);
       links = withChanged(links, changed);
       editing = null;
       draw();
-      showToast('Access changed');
+      showToast('Link changed');
     } catch (err) {
-      failed(err, accessPicker);
+      failed(err, editPicker);
       if (err instanceof LinksHttpError && err.code === 'link-changed') {
         // Changed on another device first: show it as it is now, to check and save again.
         await refreshLinks();
         await reload();
         const now = links.find(other => sameLink(other, link));
-        if (now && editing && sameLink(editing, now)) openAccess(now);
+        if (now && editing && sameLink(editing, now)) openEditor(now);
       }
     } finally {
       saving = false;
@@ -773,14 +834,14 @@ export function showLinkSheet(drop: DropMeta, scopeId: string): void {
       case 'qr':
         await showQr(qrFor === code ? null : row);
         break;
-      case 'access': {
+      case 'edit': {
         const link = links.find(other => other.code === code && String(other.createdAt) === button.dataset.created);
         if (!link) return;
         if (editing && sameLink(editing, link)) {
           editing = null;
           draw();
         } else {
-          openAccess(link);
+          openEditor(link);
         }
         break;
       }
@@ -827,7 +888,7 @@ export function showLinkSheet(drop: DropMeta, scopeId: string): void {
     await drawHosts();
     if (isFile && !(await ownsFiles(scopeId))) {
       picker.hostOnly();
-      accessPicker.hostOnly();
+      editPicker.hostOnly();
     }
     const seq = ++reloadSeq;
     const fresh = await linksForDrop(scopeId, drop.id);

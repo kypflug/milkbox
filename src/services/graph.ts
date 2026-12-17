@@ -653,6 +653,35 @@ export async function hasDropJson(scope: Scope, id: string): Promise<boolean> {
 }
 
 /**
+ * A drop's JSON as OneDrive holds it now, not validated, or null when the
+ * scope holds none. As with hasDropJson, only a 404 says that.
+ */
+export async function readDropJson(scope: Scope, id: string): Promise<unknown> {
+  const ref = scopeRef(scope);
+  const tier = scopeTier(scope);
+  const path = dropJsonPath(id);
+  try {
+    const res = await graphFetch(`${itemByPathUrl(ref, path)}?$select=id,@microsoft.graph.downloadUrl`, undefined, tier);
+    return await downloadItemJson((await res.json()) as JsonItem, contentUrl(ref, path), tier);
+  } catch (err) {
+    if (isGoneError(err)) return null;
+    throw err;
+  }
+}
+
+/**
+ * When the app's own folder (Apps/Milkbox) was made, or null if OneDrive
+ * doesn't say. Deleted whole, it's made anew at the next request, so this is
+ * how what went with it is told from what was deleted out of it.
+ */
+export async function appFolderCreatedAt(): Promise<number | null> {
+  const res = await graphFetch(`${rootUrl(APPROOT)}?$select=id,createdDateTime`);
+  const { createdDateTime } = (await res.json()) as { createdDateTime?: unknown };
+  const at = typeof createdDateTime === 'string' ? Date.parse(createdDateTime) : NaN;
+  return Number.isNaN(at) ? null : at;
+}
+
+/**
  * The eTag a drop's JSON is at now, or null when the scope holds none. As
  * with hasDropJson, only a 404 says that: every other failure throws. What
  * a private edit is made conditional on when the version it was made on is

@@ -1,14 +1,24 @@
 /**
- * The Milkbox API: entitlement, redeem, erase, and code admin (short links
- * are in links.ts). Every route here has already passed CORS and
+ * The Milkbox API: entitlement, redeem, erase, and admin: codes and
+ * takedown (short links are in links.ts). Every route here has already passed CORS and
  * creator-token validation.
  */
 
 import { canonicalCode, displayCode, hashCode, newCodeBody, ulid } from './codes';
-import { domainOf, type OwnDomain } from './domains';
+import { bareHost, disableDomainStatement, domainOf, type OwnDomain } from './domains';
 import { HttpError, json, noContent, readJsonObject } from './http';
 import type { Creator } from './jwt';
-import { ERASE_ALLOWED, ERASE_BLOCKED, ERASE_RELEASES, eraseLinksStatements, erasedReleases, removesReleases } from './links';
+import {
+  checkReason,
+  disableLinksStatement,
+  ERASE_ALLOWED,
+  ERASE_BLOCKED,
+  ERASE_RELEASES,
+  erasedReleases,
+  eraseLinksStatements,
+  findLink,
+  removesReleases,
+} from './links';
 import { entitlement, isAdmin, touchAccount, type Entitlement } from './pro';
 
 const DAY_MS = 86_400_000;
@@ -254,16 +264,55 @@ export async function listCodes(request: Request, env: Env, creator: Creator): P
   });
 }
 
-/** POST /api/admin/codes/:id/revoke — the redeemer stops being Pro (unless allowlisted). */
-export async function revokeCode(env: Env, creator: Creator, id: string): Promise<Response> {
+/** Disable every link an account has, and its personal domain: the first result's changes count the links. */
+function disableAccountStatements(env: Env, owner: string, reason: string | null, now: number): D1PreparedStatement[] {
+  return [disableLinksStatement(env, owner, null, reason, now), disableDomainStatement(env, owner, reason, now)];
+}
+
+/**
+ * POST /api/admin/codes/:id/revoke [{ disableLinks?, reason? }] — the
+ * redeemer stops being Pro (unless allowlisted), so their links are frozen:
+ * still open, and theirs to revoke, but not to change. `disableLinks`
+ * disables them all instead, and their domain → { disabled }, how many it
+ * did. It works on a code already revoked too, for abuse found afterwards.
+ */
+export async function revokeCode(request: Request, env: Env, creator: Creator, id: string): Promise<Response> {
   requireAdmin(env, creator);
   if (!CODE_ID.test(id)) throw new HttpError(404, 'not-found');
-  const result = await env.DB.prepare('UPDATE upgrade_codes SET revoked_at = ?2 WHERE id = ?1 AND revoked_at IS NULL')
-    .bind(id, Date.now())
-    .run();
-  if (result.meta.changes === 0) {
-    const exists = await env.DB.prepare('SELECT 1 FROM upgrade_codes WHERE id = ?1').bind(id).first();
-    if (!exists) throw new HttpError(404, 'not-found');
-  }
-  return noContent();
+  // A plain revoke has no body, as from apps before takedown.
+  const body = request.headers.has('Content-Type') ? await readJsonObject(request) : {};
+  const { disableLinks = false } = body;
+  if (typeof disableLinks !== 'boolean') throw new HttpError(400, 'bad-request');
+  const reason = checkReason(body.reason);
+  const row = await env.DB.prepare('SELECT redeemed_by FROM upgrade_codes WHERE id = ?1').bind(id).first<{ redeemed_by: string | null }>();
+  if (!row) throw new HttpError(404, 'not-found');
+  const now = Date.now();
+  const results = await env.DB.batch([
+    env.DB.prepare('UPDATE upgrade_codes SET revoked_at = ?2 WHERE id = ?1 AND revoked_at IS NULL').bind(id, now),
+    ...(disableLinks && row.redeemed_by ? disableAccountStatements(env, row.redeemed_by, reason, now) : []),
+  ]);
+  return disableLinks ? json({ disabled: results[1]?.meta.changes ?? 0 }) : noContent();
+}
+
+/**
+ * POST /api/admin/links/:code/disable { reason, host?, all? } → { disabled }:
+ * take down a link, or with `all` every link its owner has and their domain,
+ * so an admin needs only a reported address, never an account id. `host` is
+ * the personal domain in that address, if it had one: the link must be one
+ * made for it. `disabled` is 0 when there was nothing left to disable.
+ */
+export async function disableLink(request: Request, env: Env, creator: Creator, code: string): Promise<Response> {
+  requireAdmin(env, creator);
+  const body = await readJsonObject(request);
+  const { all = false, host = null } = body;
+  if (typeof all !== 'boolean' || (host !== null && typeof host !== 'string')) throw new HttpError(400, 'bad-request');
+  const reason = checkReason(body.reason);
+  if (!reason) throw new HttpError(400, 'bad-reason');
+  const link = await findLink(env, code, host === null ? null : bareHost(host));
+  if (!link) throw new HttpError(404, 'not-found');
+  const now = Date.now();
+  const results = await env.DB.batch(
+    all ? disableAccountStatements(env, link.owner, reason, now) : [disableLinksStatement(env, link.owner, link, reason, now)],
+  );
+  return json({ disabled: results[0]?.meta.changes ?? 0 });
 }

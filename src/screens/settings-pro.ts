@@ -10,15 +10,19 @@
 
 import { showToast } from '../components/toast';
 import {
+  disableShortLink,
   listCodes,
+  MAX_REASON,
   mintCode,
+  parseLinkAddress,
   revokeCode,
+  revokeCodeAndLinks,
   shortUrlLabel,
   type MintedCode,
   type ShortLink,
   type UpgradeCode,
 } from '../services/links-api';
-import { canMakeLinks, deleteAllLinks, getLinks, onLinksChange, revokeLink } from '../services/links';
+import { canMakeLinks, deleteAllLinks, getLinks, isLive, onLinksChange, refreshLinks, revokeLink } from '../services/links';
 import {
   deleteProData,
   describeProError,
@@ -49,11 +53,11 @@ export const PRO_ABOUT_HTML = `
             link, the address it goes to, the text it shows, or a file’s name, size and caption and the
             OneDrive address it opens, with the OneDrive ids of its sharing until that’s removed (the file
             itself stays in your OneDrive), and the email addresses of the people a private link names.
-            Links keep working, even if you delete their drops or this folder, until you revoke them or
-            delete them all in Settings › Pro; only a file link’s file can’t be opened once its drop is
-            deleted. When you delete them all, the id stays only on the upgrade code you redeemed,
-            because that’s what makes you Pro, and, for at most 30 days, on any file link’s OneDrive ids
-            whose sharing this app hasn’t removed yet.
+            A link ends when you revoke it, when you delete its drop or leave its chat, or when it expires,
+            if you gave it an expiry. Deleting this folder doesn’t end your links, though a file link has no
+            file to open then: to end them all, use Settings › Pro. When you delete them all there, the id
+            stays only on the upgrade code you redeemed, because that’s what makes you Pro, and, for at most
+            30 days, on any file link’s OneDrive ids whose sharing this app hasn’t removed yet.
           </p>`;
 
 const EXPIRY_CHOICES: Array<{ days: number | null; label: string }> = [
@@ -140,6 +144,14 @@ function domainHtml(record: ProRecord): string {
   return `<p class="settings-hint" data-pro-domain>${text}</p>`;
 }
 
+/** What an account that isn't Pro any more can still do with its links. */
+function frozenText(links: ShortLink[]): string {
+  const live = links.filter(link => isLive(link)).length;
+  if (!live) return '';
+  const still = live === 1 ? 'Your link still works' : `Your ${live} links still work`;
+  return `${still}. You can revoke ${live === 1 ? 'it' : 'them'}, but not change ${live === 1 ? 'it' : 'them'} or make more.`;
+}
+
 /** Your links, and the button that erases what mb.direct keeps. */
 function linksHtml(record: ProRecord, links: ShortLink[]): string {
   if (!links.length) {
@@ -182,9 +194,7 @@ function proBodyHtml(record: ProRecord | null, links: ShortLink[]): string {
   if (!record.status.pro) {
     return `
       <p class="settings-pro-status">${escapeHtml(statusLine(record))}</p>
-      <p class="settings-hint">Enter an upgrade code to turn Pro on.${
-        links.length ? ' Your links keep working, and you can still revoke them.' : ''
-      }</p>
+      <p class="settings-hint">${frozenText(links)} Enter an upgrade code to turn Pro on.</p>
       ${redeemFormHtml(false)}
       ${linksHtml(record, links)}`;
   }
@@ -207,8 +217,43 @@ function codeStatusText(code: UpgradeCode): string {
   }
 }
 
-function codeRowHtml(code: UpgradeCode): string {
-  const revokable = code.status === 'unredeemed' || code.status === 'redeemed';
+/** Why, for a takedown: its owner reads it in Your links. */
+function reasonInputHtml(placeholder: string): string {
+  return `<input class="settings-input" name="reason" type="text" maxlength="${MAX_REASON}" autocomplete="off"
+                 placeholder="${placeholder}" aria-label="Reason">`;
+}
+
+/** Under a redeemed code's row: revoking it, with or without its account's links, or just the links once it's revoked. */
+function codeFormHtml(code: UpgradeCode): string {
+  const revoked = code.status === 'revoked';
+  return `
+      <form class="settings-code-form" data-code-form="${escapeAttr(code.id)}">
+        <p class="settings-hint settings-fine">${
+          revoked
+            ? 'This disables every link this account has, and its own domain. It can still revoke them.'
+            : 'This account stops being Pro, unless it’s allowlisted. Its links keep working, but it can’t change them or make more.'
+        }</p>
+        ${
+          revoked
+            ? ''
+            : `<label class="settings-check"><input type="checkbox" name="links"> Disable all its links too, and its own domain</label>`
+        }
+        <div data-code-reason${revoked ? '' : ' hidden'}>${reasonInputHtml('Reason, shown to them (optional)')}</div>
+        <div class="settings-actions">
+          <button class="settings-button settings-button-danger" type="submit">${revoked ? 'Disable links' : 'Revoke'}</button>
+          <button class="settings-button" type="button" data-code-cancel>Cancel</button>
+        </div>
+      </form>`;
+}
+
+function codeRowHtml(code: UpgradeCode, open = false): string {
+  // A revoked code that was redeemed: its account's links can still be disabled, for abuse found afterwards.
+  const action =
+    code.status === 'unredeemed' || code.status === 'redeemed'
+      ? 'Revoke'
+      : code.status === 'revoked' && code.redeemedAt !== null
+        ? 'Disable links'
+        : null;
   return `
     <li class="settings-code-row" data-code-id="${escapeAttr(code.id)}">
       <div class="settings-code-main">
@@ -217,11 +262,11 @@ function codeRowHtml(code: UpgradeCode): string {
         <span class="settings-code-status">${escapeHtml(codeStatusText(code))}</span>
       </div>
       ${
-        revokable
+        action && !open
           ? `<button class="settings-button settings-button-danger settings-button-small" type="button"
-                     data-revoke="${escapeAttr(code.id)}">Revoke</button>`
+                     data-revoke="${escapeAttr(code.id)}">${action}</button>`
           : ''
-      }
+      }${open ? codeFormHtml(code) : ''}
     </li>`;
 }
 
@@ -246,7 +291,19 @@ const ADMIN_BODY_HTML = `
   <ul class="settings-code-list" data-admin-codes></ul>
   <div class="settings-actions" data-admin-more hidden>
     <button class="settings-button" type="button" data-codes-more>Show older codes</button>
-  </div>`;
+  </div>
+  <h4 class="settings-sublabel settings-sublabel-next">Disable a link</h4>
+  <form class="settings-admin-mint" data-admin-disable>
+    <input class="settings-input" name="address" type="text" maxlength="2048" autocomplete="off" autocapitalize="none"
+           spellcheck="false" placeholder="Its address, e.g. mb.direct/name" aria-label="Link to disable">
+    ${reasonInputHtml('Reason, shown to its owner')}
+    <label class="settings-check"><input type="checkbox" name="all"> Disable every link its owner has, and their domain</label>
+    <p class="settings-hint settings-fine">Its page will say it’s been disabled. A file link’s OneDrive sharing stays until its
+      owner revokes the link: only their app can remove it.</p>
+    <div class="settings-actions">
+      <button class="settings-button settings-button-danger" type="submit">Disable</button>
+    </div>
+  </form>`;
 
 function mintedHtml(minted: MintedCode): string {
   return `
@@ -288,6 +345,42 @@ export function mountProSettings(panel: HTMLElement): ProSettingsApi {
    * the entry goes.
    */
   const revokedHere = new Map<string, number>();
+
+  /** Draw a code's row again where it is now, with its form open or not. */
+  function redrawCode(id: string, open = false): void {
+    const code = shown.get(id);
+    const row = codeRow(id);
+    if (!code || !row) return;
+    row.outerHTML = codeRowHtml(code, open);
+    if (open) codeRow(id)?.querySelector<HTMLElement>('input, button')?.focus();
+  }
+
+  function disabledText(count: number): string {
+    if (count === 0) return 'No links left to disable';
+    return count === 1 ? 'Link disabled' : `${count} links disabled`;
+  }
+
+  /** Revoke a code, and with `links` disable what its account has made (also for a code revoked before). */
+  async function revoke(id: string, links: boolean, reason: string | null): Promise<void> {
+    const before = shown.get(id);
+    if (links) {
+      const count = await revokeCodeAndLinks(id, reason);
+      const disabled = disabledText(count);
+      showToast(before?.status === 'revoked' ? disabled : `Code revoked. ${disabled}`);
+      // The account may be this one.
+      void refreshLinks();
+    } else {
+      await revokeCode(id);
+      showToast('Code revoked');
+    }
+    if (before?.status !== 'revoked') revokedHere.set(id, Date.now());
+    // Update the row where it is now, so an older page stays open. The
+    // list may have been redrawn meanwhile, so find it again by id; any
+    // later redraw applies the revoke through withLocalRevokes.
+    const code = shown.get(id);
+    if (code) shown.set(id, withLocalRevokes(code));
+    redrawCode(id);
+  }
 
   function withLocalRevokes(code: UpgradeCode): UpgradeCode {
     const at = revokedHere.get(code.id);
@@ -387,10 +480,20 @@ export function mountProSettings(panel: HTMLElement): ProSettingsApi {
       const page = await listCodes();
       if (generation !== listGeneration) return;
       const codes = page.codes.map(withLocalRevokes);
+      const open = list.querySelector<HTMLFormElement>('[data-code-form]');
+      const focused = open?.contains(document.activeElement) ? (document.activeElement as HTMLElement) : null;
+      const before = shown;
       shown = new Map(codes.map(code => [code.id, code]));
       list.innerHTML = codes.length
-        ? codes.map(codeRowHtml).join('')
+        ? codes.map(code => codeRowHtml(code)).join('')
         : '<li class="settings-hint">No codes yet.</li>';
+      // A form open under its row stays, with what's in it, while it still asks the right thing.
+      const id = open?.dataset.codeForm;
+      if (open && id && shown.has(id) && shown.get(id)!.status === before.get(id)?.status) {
+        redrawCode(id, true);
+        codeRow(id)?.querySelector('[data-code-form]')?.replaceWith(open);
+        focused?.focus();
+      }
       showMore(page.next);
     } catch (err) {
       if (generation !== listGeneration) return;
@@ -410,7 +513,7 @@ export function mountProSettings(panel: HTMLElement): ProSettingsApi {
     if (generation !== listGeneration || !list.isConnected) return;
     const fresh = page.codes.filter(code => !shown.has(code.id)).map(withLocalRevokes);
     for (const code of fresh) shown.set(code.id, code);
-    list.insertAdjacentHTML('beforeend', fresh.map(codeRowHtml).join(''));
+    list.insertAdjacentHTML('beforeend', fresh.map(code => codeRowHtml(code)).join(''));
     showMore(page.next);
   }
 
@@ -465,7 +568,39 @@ export function mountProSettings(panel: HTMLElement): ProSettingsApi {
         if (slot) slot.innerHTML = mintedHtml(minted);
         await loadCodes();
       });
+    } else if (form.matches('[data-code-form]')) {
+      event.preventDefault();
+      const id = form.dataset.codeForm!;
+      const links = form.querySelector<HTMLInputElement>('input[name="links"]')?.checked ?? true;
+      const reason = form.querySelector<HTMLInputElement>('input[name="reason"]')!.value.trim() || null;
+      void run(form.querySelector<HTMLButtonElement>('button[type="submit"]'), () => revoke(id, links, reason));
+    } else if (form.matches('[data-admin-disable]')) {
+      event.preventDefault();
+      const address = form.querySelector<HTMLInputElement>('input[name="address"]')!;
+      const why = form.querySelector<HTMLInputElement>('input[name="reason"]')!;
+      const all = form.querySelector<HTMLInputElement>('input[name="all"]')!.checked;
+      const link = parseLinkAddress(address.value);
+      const reason = why.value.trim();
+      if (!link || !reason) {
+        showToast(link ? 'Give a reason: its owner will see it.' : 'Enter a short link’s address, like mb.direct/name.', 'error');
+        (link ? why : address).focus();
+        return;
+      }
+      const label = shortUrlLabel(link);
+      if (!confirm(all ? `Disable ${label} and every other link its owner has? This can’t be undone here.` : `Disable ${label}? This can’t be undone here.`)) return;
+      void run(form.querySelector<HTMLButtonElement>('button[type="submit"]'), async () => {
+        showToast(disabledText(await disableShortLink(link, reason, all)));
+        form.reset();
+        void refreshLinks();
+      });
     }
+  };
+
+  const onChange = (event: Event) => {
+    const box = event.target;
+    if (!(box instanceof HTMLInputElement) || box.name !== 'links') return;
+    const reason = box.closest('[data-code-form]')?.querySelector<HTMLElement>('[data-code-reason]');
+    if (reason) reason.hidden = !box.checked;
   };
 
   const onClick = (event: MouseEvent) => {
@@ -553,32 +688,29 @@ export function mountProSettings(panel: HTMLElement): ProSettingsApi {
       return;
     }
 
+    if (button.dataset.codeCancel !== undefined) {
+      redrawCode(button.closest<HTMLElement>('[data-code-form]')!.dataset.codeForm!);
+      return;
+    }
+
     const revokeId = button.dataset.revoke;
     if (revokeId) {
+      // One an account has: what becomes of its links is asked in the row.
+      if (shown.get(revokeId)?.status !== 'unredeemed') {
+        redrawCode(revokeId, true);
+        return;
+      }
       const row = button.closest('.settings-code-row');
       const what = row?.querySelector('.settings-code-label')?.textContent?.replace(/\s+/g, ' ').trim() ?? 'this code';
       if (!confirm(`Revoke ${what}? If it was redeemed, that account stops being Pro unless it’s allowlisted.`)) return;
-      void run(button, async () => {
-        await revokeCode(revokeId);
-        showToast('Code revoked');
-        revokedHere.set(revokeId, Date.now());
-        // Update the row where it is now, so an older page stays open. The
-        // list may have been redrawn meanwhile, so find it again by id; any
-        // later redraw applies the revoke through withLocalRevokes.
-        const code = shown.get(revokeId);
-        const current = codeRow(revokeId);
-        if (code && current) {
-          const revoked = withLocalRevokes(code);
-          shown.set(revokeId, revoked);
-          current.outerHTML = codeRowHtml(revoked);
-        }
-      });
+      void run(button, () => revoke(revokeId, false, null));
     }
   };
 
   const unsubscribe = onProChange(() => void paint());
   const unsubscribeLinks = onLinksChange(() => void paint());
   panel.addEventListener('submit', onSubmit);
+  panel.addEventListener('change', onChange);
   panel.addEventListener('click', onClick);
 
   return {
@@ -598,6 +730,7 @@ export function mountProSettings(panel: HTMLElement): ProSettingsApi {
       unsubscribe();
       unsubscribeLinks();
       panel.removeEventListener('submit', onSubmit);
+      panel.removeEventListener('change', onChange);
       panel.removeEventListener('click', onClick);
     },
   };

@@ -61,7 +61,7 @@ built as an installable PWA. Live at [milkbox.stuntcamp.app](https://milkbox.stu
 - **A short link is public or private.** Public: anyone with the link can
   open it. Private: only the people you name can, by email address, once
   they sign in with a Microsoft account for that address (and you, always).
-  You can change that later. For a file, your browser adds OneDrive's own
+  You can change that later, and give a link an expiry. For a file, your browser adds OneDrive's own
   sharing to match: an "anyone with the link" sharing link, or an invite for
   each person you name (OneDrive doesn't email them). Private means the
   link, not the file: sharing the file already has in OneDrive, or through
@@ -82,11 +82,13 @@ built as an installable PWA. Live at [milkbox.stuntcamp.app](https://milkbox.stu
   sharing), and how often it was opened.
   It keeps nothing about who opens a link (a visitor's sign-in stays in a
   cookie in their browser), and it never receives your files or a OneDrive
-  token. A link holds a copy of its drop as it was when you made it, so
-  editing or deleting the drop doesn't change it (though a deleted file
-  can't be opened): revoke it from the drop or in Settings › Pro. That also
-  removes the OneDrive sharing Milkbox added to a file, unless another of
-  your links uses it. Settings › Pro can also delete every link and the rest
+  token. A link follows its drop: edit the drop and the link changes, delete
+  the drop or leave its chat and the link ends. An edit reaches the link only
+  from a device with Pro turned on, since one without it never contacts
+  `mb.direct`. You can also revoke a link from its drop or in Settings › Pro. When a link
+  ends, the OneDrive sharing Milkbox added to a file goes too, unless another
+  of your links uses it. If you delete the whole `Apps/Milkbox` folder, your
+  links stay. Settings › Pro can also delete every link and the rest
   of what `mb.direct` keeps. The id stays only on the code you redeemed,
   because that is what makes you Pro, and, for at most 30 days, on any file
   link's OneDrive ids whose sharing your browser hasn't removed yet.

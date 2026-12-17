@@ -76,3 +76,12 @@ export async function checkLinkHost(env: Env, oid: string, value: unknown): Prom
   if (domain?.state !== 'active' || domain.host !== value) throw new HttpError(409, 'domain-inactive');
   return domain.host;
 }
+
+/** Take down an account's domain, with all its links (api.ts): nothing opens there until it's enabled again. */
+export function disableDomainStatement(env: Env, owner: string, reason: string | null, now: number): D1PreparedStatement {
+  return env.DB.prepare('UPDATE domains SET disabled_at = ?2, disabled_reason = ?3 WHERE owner = ?1 AND disabled_at IS NULL').bind(
+    owner,
+    now,
+    reason,
+  );
+}

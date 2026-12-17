@@ -5,6 +5,7 @@ import { drainShareInbox } from './services/share-inbox';
 import * as coordinator from './services/sync-coordinator';
 import { resumePendingAction, startCreateChatFlow, startJoinFlow, startReconnectFlow } from './services/chat-flows';
 import { setPendingAction } from './services/pending-actions';
+import { startLinkLifecycle } from './services/link-lifecycle';
 import { refreshPro, refreshProIfDue } from './services/pro';
 import { isValidShareToken } from './services/chats';
 import { renderSignIn } from './screens/sign-in';
@@ -374,6 +375,8 @@ async function enterApp(app: HTMLElement): Promise<void> {
   void coordinator.retryDeferredDeletes();
   // Milkbox Pro: a no-op (no request at all) unless Pro was turned on here.
   void refreshPro();
+  // Short links follow their drops. Without Pro there are none to follow.
+  startLinkLifecycle();
 
   // A notification tap on an already-open window arrives as a worker
   // message — route to the scope it named.

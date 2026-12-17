@@ -222,6 +222,20 @@ export async function deleteChatFolder(chatId: string): Promise<void> {
   }
 }
 
+/**
+ * Whether the account's own OneDrive holds a chat's folder: whether it hosts
+ * the chat. As with hasJoinedPointer, only a 404 says no.
+ */
+export async function hasHostedChat(chatId: string): Promise<boolean> {
+  try {
+    await graphFetch(`${itemByPathUrl(APPROOT, `${CHATS_FOLDER}/${chatId}`)}?$select=id`);
+    return true;
+  } catch (err) {
+    if (isGoneError(err)) return false;
+    throw err;
+  }
+}
+
 // ─── invite links ───
 
 export interface InviteLink {

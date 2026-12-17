@@ -146,6 +146,8 @@ export function describeProError(err: unknown): string {
         return 'Too many tries. Wait a few minutes and try again.';
       case 'forbidden':
         return 'This account can’t do that.';
+      case 'not-found':
+        return 'There’s nothing there. Check it and try again.';
       default:
         return `mb.direct couldn’t do that (error ${err.status}). Try again.`;
     }
