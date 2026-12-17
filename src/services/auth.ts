@@ -5,8 +5,10 @@ import {
   type AuthenticationResult,
   InteractionRequiredAuthError,
   BrowserAuthError,
+  CacheLookupPolicy,
+  AuthError,
 } from '@azure/msal-browser';
-import { backupMsalCache, clearMsalCacheBackup } from './msal-cache-backup';
+import { backupMsalCache, clearMsalCacheBackup, signOutBegun } from './msal-cache-backup';
 import { CLIENT_ID, ACCOUNT_HINT_KEY, LINKS_SCOPE } from './auth-config';
 
 const REDIRECT_URI = window.location.origin + '/';
@@ -30,7 +32,8 @@ const msalConfig: Configuration = {
  * Pro short link to a file (createLink on the file); solo users who do
  * neither never see the broader prompt. Milkbox Pro adds the links tier: a token for
  * Milkbox's own link service at mb.direct (not Graph), consented only when
- * the user enters an upgrade code or turns Pro on.
+ * the user enters an upgrade code or turns Pro on. Microsoft remembers that
+ * for the account, so its other devices get the token without asking again.
  */
 const BASE_SCOPES = ['Files.ReadWrite.AppFolder', 'User.Read', 'offline_access'];
 const SHARE_SCOPES = ['Files.ReadWrite', 'User.Read', 'offline_access'];
@@ -376,6 +379,54 @@ async function hasConsent(tier: ConsentTier): Promise<boolean> {
 
 export const hasShareConsent = (): Promise<boolean> => hasConsent('share');
 export const hasLinksConsent = (): Promise<boolean> => hasConsent('links');
+
+/**
+ * The base scopes for a renewal nothing else may share. MSAL merges requests
+ * in flight for the same scopes in the same order, whatever else they ask
+ * for, so a Graph call that only needed its cached token would otherwise
+ * fail along with a background check, and redirect.
+ */
+const BASE_SCOPES_APART = [...BASE_SCOPES].reverse();
+
+/** Microsoft said no to a token request, rather than failing to answer it. */
+function isRefusal(err: unknown): boolean {
+  return err instanceof InteractionRequiredAuthError || (err instanceof AuthError && err.errorCode === 'invalid_grant');
+}
+
+/**
+ * Whether the account has allowed the links tier already, on another device
+ * say: the same question for a background check nobody asked for. It shows
+ * nothing, never redirects, and opens no hidden iframe, which could hold
+ * things up for seconds. Null when the session has run out, which leaves no
+ * way to tell; throws when Microsoft can't be reached.
+ */
+export async function findLinksConsent(): Promise<boolean | null> {
+  const msal = getMsal();
+  const account = getAccount();
+  if (!account) return null;
+  try {
+    const result = await msal.acquireTokenSilent({
+      scopes: LINKS_SCOPES,
+      account,
+      cacheLookupPolicy: CacheLookupPolicy.AccessTokenAndRefreshToken,
+    });
+    if (!result.fromCache) backupMsalCache().catch(() => {});
+    return true;
+  } catch (err) {
+    if (!isRefusal(err)) throw err;
+  }
+  if (signOutBegun()) return null;
+  // A session that has run out can be refused in the same words as a missing
+  // permission. If the session still renews, it was the permission.
+  try {
+    await msal.acquireTokenSilent({ scopes: BASE_SCOPES_APART, account, cacheLookupPolicy: CacheLookupPolicy.RefreshToken });
+    backupMsalCache().catch(() => {});
+    return false;
+  } catch (err) {
+    if (!isRefusal(err)) throw err;
+    return null;
+  }
+}
 
 /**
  * Start the interactive consent round-trip for a consent tier. The caller

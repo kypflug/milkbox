@@ -52,7 +52,9 @@ built as an installable PWA. Live at [milkbox.stuntcamp.app](https://milkbox.stu
   code in Settings › Pro. It's the one part of Milkbox with a server: a
   Cloudflare Worker at `mb.direct` ([`links-worker/`](links-worker)). Turning
   it on asks Microsoft, once, for a token that works only with that service
-  and can't read your OneDrive.
+  and can't read your OneDrive. Your other devices then turn it on by
+  themselves: they ask Microsoft, never `mb.direct`, whether you've allowed
+  that.
 - **Pro makes short links** for your link, text, file and photo drops:
   `mb.direct/k7q2xm4p`, or a name you choose. A link drop's goes straight to
   its address, a text drop's shows the text on a page at `mb.direct`, and a
@@ -84,14 +86,15 @@ built as an installable PWA. Live at [milkbox.stuntcamp.app](https://milkbox.stu
   cookie in their browser), and it never receives your files or a OneDrive
   token. A link follows its drop: edit the drop and the link changes, delete
   the drop or leave its chat and the link ends. An edit reaches the link only
-  from a device with Pro turned on, since one without it never contacts
+  from a device with Pro on, since one without it never contacts
   `mb.direct`. You can also revoke a link from its drop or in Settings › Pro. When a link
   ends, the OneDrive sharing Milkbox added to a file goes too, unless another
   of your links uses it. If you delete the whole `Apps/Milkbox` folder, your
   links stay. Settings › Pro can also delete every link and the rest
   of what `mb.direct` keeps. The id stays only on the code you redeemed,
   because that is what makes you Pro, and, for at most 30 days, on any file
-  link's OneDrive ids whose sharing your browser hasn't removed yet.
+  link's OneDrive ids whose sharing your browser hasn't removed yet. If an
+  admin disabled your domain for abuse, its name stays too, without your id.
 
 ## Development
 

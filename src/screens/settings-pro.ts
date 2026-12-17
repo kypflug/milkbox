@@ -2,10 +2,10 @@
  * Settings › Pro (everyone) and Settings › Admin (admins only).
  *
  * Drawing Pro reads only the local records (services/pro.ts, and the link
- * mirror in services/links.ts): it makes no request and asks for no consent.
- * Only Redeem and "Turn it on" do, and only an account that has turned Pro
- * on refreshes from mb.direct when Settings opens. Everything mb.direct
- * returns is escaped before it's drawn.
+ * mirror in services/links.ts). Only Redeem and "Turn it on" ask for consent,
+ * and only an account that has given it, here or on another device, hears
+ * from mb.direct when Settings opens. Everything mb.direct returns is
+ * escaped before it's drawn.
  */
 
 import { showToast } from '../components/toast';
@@ -24,8 +24,10 @@ import {
 } from '../services/links-api';
 import { canMakeLinks, deleteAllLinks, getLinks, isLive, onLinksChange, refreshLinks, revokeLink } from '../services/links';
 import {
+  connectDomain,
   deleteProData,
   describeProError,
+  disconnectDomain,
   getProRecord,
   onProChange,
   refreshPro,
@@ -132,7 +134,7 @@ function linkRowHtml(link: ShortLink): string {
     </li>`;
 }
 
-/** The account's own domain for its links, if it has one. Read-only: it's added by hand (docs/CUSTOM_DOMAINS_SPEC.md). */
+/** The account's own domain for its links, if it has one. An admin connects theirs under Admin. */
 function domainHtml(record: ProRecord): string {
   const { domain } = record.status;
   if (!domain) return '';
@@ -292,6 +294,8 @@ const ADMIN_BODY_HTML = `
   <div class="settings-actions" data-admin-more hidden>
     <button class="settings-button" type="button" data-codes-more>Show older codes</button>
   </div>
+  <h4 class="settings-sublabel settings-sublabel-next">Your own domain</h4>
+  <div data-admin-domain></div>
   <h4 class="settings-sublabel settings-sublabel-next">Disable a link</h4>
   <form class="settings-admin-mint" data-admin-disable>
     <input class="settings-input" name="address" type="text" maxlength="2048" autocomplete="off" autocapitalize="none"
@@ -304,6 +308,30 @@ const ADMIN_BODY_HTML = `
       <button class="settings-button settings-button-danger" type="submit">Disable</button>
     </div>
   </form>`;
+
+/** An admin's own domain: the form to connect one, or the one that is. */
+function adminDomainHtml(host: string | null): string {
+  if (host) {
+    return `
+      <div class="settings-code-row">
+        <div class="settings-code-main"><span class="settings-code-label settings-mono">${escapeHtml(host)}</span></div>
+        <button class="settings-button settings-button-danger settings-button-small" type="button" data-domain-disconnect="${escapeAttr(host)}">Disconnect</button>
+      </div>`;
+  }
+  return `
+    <form class="settings-inline-form" data-admin-domain-form>
+      <input class="settings-input" name="domain" type="text" inputmode="url" maxlength="300" autocomplete="off" autocapitalize="none"
+             spellcheck="false" enterkeyhint="go" placeholder="example.link" aria-label="Your domain">
+      <button class="settings-button" type="submit">Connect</button>
+    </form>
+    <p class="settings-hint settings-fine">Set up its route in Cloudflare first (<span class="settings-mono">docs/CUSTOM_DOMAINS_SPEC.md</span>
+      has the steps). New links then use it. Links you’ve already made stay at mb.direct.</p>`;
+}
+
+/** A domain as someone might paste it: without the scheme, or a slash at the end. */
+function domainFrom(typed: string): string {
+  return typed.trim().replace(/^https?:\/\//i, '').replace(/\/$/, '');
+}
 
 function mintedHtml(minted: MintedCode): string {
   return `
@@ -318,7 +346,7 @@ function mintedHtml(minted: MintedCode): string {
 }
 
 export interface ProSettingsApi {
-  /** Settings opened: draw from the cache, then refresh if Pro is on. */
+  /** Settings opened: draw from the cache, then refresh, or find out if the account has Pro. */
   onOpen(): void;
   teardown(): void;
 }
@@ -332,6 +360,8 @@ export function mountProSettings(panel: HTMLElement): ProSettingsApi {
   let drawnKey = '';
   /** The account's own domain as last drawn: erasing the account takes it too. */
   let domain: string | null = null;
+  /** The one the Admin section shows; undefined before it's drawn. */
+  let drawnDomain: string | null | undefined;
   let busy = false;
   let minted: MintedCode | null = null;
   /** The codes on screen, by id, and the cursor for the page after them. */
@@ -448,6 +478,7 @@ export function mountProSettings(panel: HTMLElement): ProSettingsApi {
     if (admin && adminSection.hidden) {
       adminSection.hidden = false;
       adminBody.innerHTML = ADMIN_BODY_HTML;
+      drawnDomain = undefined;
       void loadCodes();
     } else if (!admin && !adminSection.hidden) {
       adminSection.hidden = true;
@@ -457,6 +488,11 @@ export function mountProSettings(panel: HTMLElement): ProSettingsApi {
       nextCursor = null;
       listGeneration++;
       revokedHere.clear();
+    }
+    // Only when it changes, so one being typed stays.
+    if (admin && domain !== drawnDomain && !busy) {
+      drawnDomain = domain;
+      adminBody.querySelector<HTMLElement>('[data-admin-domain]')!.innerHTML = adminDomainHtml(domain);
     }
   }
 
@@ -567,6 +603,18 @@ export function mountProSettings(panel: HTMLElement): ProSettingsApi {
         const slot = adminBody.querySelector<HTMLElement>('[data-admin-minted]');
         if (slot) slot.innerHTML = mintedHtml(minted);
         await loadCodes();
+      });
+    } else if (form.matches('[data-admin-domain-form]')) {
+      event.preventDefault();
+      const input = form.querySelector<HTMLInputElement>('input[name="domain"]')!;
+      const host = domainFrom(input.value);
+      if (!host) {
+        input.focus();
+        return;
+      }
+      void run(form.querySelector<HTMLButtonElement>('button[type="submit"]'), async () => {
+        if (await connectDomain(host)) showToast('Domain connected. New links use it.');
+        else showToast('Domain connected, but it was disabled earlier, so links don’t open there.', 'error');
       });
     } else if (form.matches('[data-code-form]')) {
       event.preventDefault();
@@ -683,6 +731,17 @@ export function mountProSettings(panel: HTMLElement): ProSettingsApi {
       return;
     }
 
+    // The one this row shows: the account's may have changed since it was drawn.
+    const host = button.dataset.domainDisconnect;
+    if (host) {
+      if (!confirm(`Disconnect ${host}? Links stop opening there. The same links keep working at mb.direct.`)) return;
+      void run(button, async () => {
+        await disconnectDomain(host);
+        showToast('Domain disconnected');
+      });
+      return;
+    }
+
     if (button.dataset.codesMore !== undefined) {
       void run(button, loadOlderCodes);
       return;
@@ -723,7 +782,7 @@ export function mountProSettings(panel: HTMLElement): ProSettingsApi {
         const listShown = !adminSection.hidden;
         await paint();
         if (listShown && !adminSection.hidden) void loadCodes();
-        if (await getProRecord()) await refreshPro();
+        await refreshPro({ now: true });
       })();
     },
     teardown() {

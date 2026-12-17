@@ -1,11 +1,20 @@
 /**
- * The Milkbox API: entitlement, redeem, erase, and admin: codes and
- * takedown (short links are in links.ts). Every route here has already passed CORS and
- * creator-token validation.
+ * The Milkbox API: entitlement, redeem, erase, personal domains, and admin:
+ * codes and takedown (short links are in links.ts). Every route here has
+ * already passed CORS and creator-token validation.
  */
 
 import { canonicalCode, displayCode, hashCode, newCodeBody, ulid } from './codes';
-import { bareHost, disableDomainStatement, domainOf, type OwnDomain } from './domains';
+import {
+  bareHost,
+  changeDomain,
+  checkDomain,
+  connectDomainStatements,
+  disableDomainStatement,
+  domainOf,
+  removeDomainStatements,
+  type OwnDomain,
+} from './domains';
 import { HttpError, json, noContent, readJsonObject } from './http';
 import type { Creator } from './jwt';
 import {
@@ -19,7 +28,7 @@ import {
   findLink,
   removesReleases,
 } from './links';
-import { entitlement, isAdmin, touchAccount, type Entitlement } from './pro';
+import { entitlement, isAdmin, touchAccount, touchDomainOwnerStatement, type Entitlement } from './pro';
 
 const DAY_MS = 86_400_000;
 const REDEEM_WINDOW_MS = 10 * 60_000;
@@ -37,8 +46,8 @@ async function accountView(env: Env, oid: string): Promise<Entitlement & { domai
 
 /**
  * GET /api/me — what this account is. Read-only: an account row is written
- * only when there's something to keep (a redeemed or minted code, or a
- * link), so a device that merely checks never re-creates data the owner
+ * only when there's something to keep (a redeemed or minted code, a link or
+ * a domain), so a device that merely checks never re-creates data the owner
  * deleted.
  */
 export async function getMe(env: Env, creator: Creator): Promise<Response> {
@@ -48,7 +57,8 @@ export async function getMe(env: Env, creator: Creator): Promise<Response> {
 /**
  * DELETE /api/me[?release=1] — erase the account: every link (its code
  * retired, never reissued), its personal domain and the account row, in one
- * transaction. Every
+ * transaction. (A domain that's been taken down leaves its name behind, so
+ * that it stays down, but nothing about whose it was.) Every
  * OneDrive permission Milkbox made for its links joins the list of releases
  * → `{ release }`, its first page, for the client to remove and confirm as
  * after a revoke (see DELETE /api/links/:code). They stay listed until it
@@ -62,7 +72,7 @@ export async function deleteMe(request: Request, env: Env, creator: Creator): Pr
   const release = removesReleases(request);
   const results = await env.DB.batch([
     ...eraseLinksStatements(env, creator.oid, Date.now(), release),
-    env.DB.prepare(`DELETE FROM domains WHERE owner = ?1 AND ${ERASE_ALLOWED}`).bind(creator.oid, release ? 1 : 0),
+    ...removeDomainStatements(env, `owner = ?1 AND ${ERASE_ALLOWED}`, [creator.oid, release ? 1 : 0]),
     env.DB.prepare(`DELETE FROM accounts WHERE oid = ?1 AND ${ERASE_ALLOWED}`).bind(creator.oid, release ? 1 : 0),
   ]);
   const blocked = (results[ERASE_BLOCKED]?.results[0] as { blocked?: number } | undefined)?.blocked;
@@ -138,6 +148,48 @@ export async function redeem(request: Request, env: Env, creator: Creator): Prom
   if (changes !== 1) throw new HttpError(409, 'code-used');
   await touchAccount(env, creator);
   return json(await accountView(env, creator.oid));
+}
+
+// ─── personal domain ───
+
+/**
+ * PUT /api/domain { host } — connect a domain to the caller's account, for
+ * its short links → the account, as /api/me. Admins only, with no proof
+ * asked: the domain's route to this Worker is set up in the Cloudflare
+ * account it runs in, which is theirs. One per account, and one account per
+ * domain. Connecting the one that's already connected changes nothing. One
+ * that's been taken down stays down, disconnected or not: see "Undoing a
+ * takedown" in docs/SHORT_LINKS_SPEC.md.
+ */
+export async function connectDomain(request: Request, env: Env, creator: Creator): Promise<Response> {
+  requireAdmin(env, creator);
+  const host = checkDomain(env, (await readJsonObject(request)).host);
+  // One transaction, so an erase on another device is before all of it or after.
+  const domain = await changeDomain(env, creator.oid, [
+    ...connectDomainStatements(env, creator.oid, host, Date.now()),
+    touchDomainOwnerStatement(env, creator, host),
+  ]);
+  if (domain?.host !== host) throw new HttpError(409, domain ? 'domain-exists' : 'domain-taken');
+  return json({ ...(await entitlement(env, creator.oid)), domain });
+}
+
+/**
+ * DELETE /api/domain { host } — disconnect the caller's domain → the account,
+ * as /api/me. Pro or not. Only the one named: if it's another by now
+ * (changed on another device), `409 domain-changed`, and nothing is removed.
+ * Its links keep `host`, so they stop opening there, carry on at mb.direct,
+ * and open there again if it's connected again.
+ */
+export async function disconnectDomain(request: Request, env: Env, creator: Creator): Promise<Response> {
+  const host = (await readJsonObject(request)).host;
+  if (typeof host !== 'string' || !host) throw new HttpError(400, 'bad-domain');
+  const left = await changeDomain(
+    env,
+    creator.oid,
+    removeDomainStatements(env, 'owner = ?1 AND host = ?2', [creator.oid, bareHost(host)]),
+  );
+  if (left) throw new HttpError(409, 'domain-changed');
+  return json(await entitlement(env, creator.oid));
 }
 
 // ─── admin ───

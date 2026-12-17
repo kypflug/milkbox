@@ -55,3 +55,12 @@ export async function touchAccount(env: Env, creator: Creator): Promise<void> {
     .bind(creator.oid, creator.name, Date.now())
     .run();
 }
+
+/** The same, but only if the account has this domain: for the transaction that connects it. */
+export function touchDomainOwnerStatement(env: Env, creator: Creator, host: string): D1PreparedStatement {
+  return env.DB.prepare(
+    `INSERT INTO accounts (oid, name, created_at)
+     SELECT ?1, ?2, ?3 WHERE EXISTS (SELECT 1 FROM domains WHERE owner = ?1 AND host = ?4)
+     ON CONFLICT(oid) DO UPDATE SET name = excluded.name`,
+  ).bind(creator.oid, creator.name, Date.now(), host);
+}
