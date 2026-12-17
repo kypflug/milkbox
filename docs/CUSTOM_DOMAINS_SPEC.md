@@ -394,12 +394,22 @@ cron leaves it alone).
 In between, a friend's domain can be added by hand, once Cloudflare for SaaS
 is on (stage 2's manual steps 1 to 3): one custom hostname in the dashboard
 and one row. That's also the cheapest way to run the trial below. The code
-they redeemed finds their account, so they need no link either:
+they redeemed finds their account, so they need no link either. Two codes can
+end in the same four characters, so look theirs up first, and check the label
+and the name:
+
+```sql
+SELECT upgrade_codes.id, label, accounts.name
+FROM upgrade_codes LEFT JOIN accounts ON accounts.oid = redeemed_by
+WHERE code_last4 = '4HWD' AND redeemed_by IS NOT NULL AND revoked_at IS NULL;
+```
+
+Then use its whole id:
 
 ```sql
 INSERT INTO domains (host, owner, created_at, verified_at)
 SELECT 'example.link', redeemed_by, unixepoch() * 1000, unixepoch() * 1000
-FROM upgrade_codes WHERE code_last4 = '4HWD' AND redeemed_by IS NOT NULL AND revoked_at IS NULL;
+FROM upgrade_codes WHERE id = '<id>' AND redeemed_by IS NOT NULL AND revoked_at IS NULL;
 ```
 
 Look for the domain in `domain_takedowns` first: this doesn't check it.
