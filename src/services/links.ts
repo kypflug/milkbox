@@ -137,6 +137,12 @@ export function canMakeLinks(record: ProRecord | null): boolean {
   return Boolean(record?.status.pro && !record.consentLost);
 }
 
+/** The account's own domain, if new links can go on it; null for mb.direct only. */
+export function linkDomain(record: ProRecord | null): string | null {
+  const domain = record?.status.domain;
+  return domain?.state === 'active' ? domain.host : null;
+}
+
 /** A link that still opens: not taken down, not expired. */
 export function isLive(link: ShortLink, now = Date.now()): boolean {
   return link.disabledAt === null && (link.expiresAt === null || link.expiresAt > now);
@@ -255,11 +261,11 @@ export async function createLink(input: NewShortLink): Promise<ShortLink> {
 export async function createFileLink(
   drop: DropMeta,
   scopeId: string,
-  opts: { name?: string; access: LinkAccess },
+  opts: { name?: string; host?: string; access: LinkAccess },
 ): Promise<ShortLink> {
   const file = drop.file;
   if (!file?.path) throw new FileGoneError();
-  const { name, access } = opts;
+  const { name, host, access } = opts;
   return shareFile({ scopeId, path: file.path, access, preview: drop.kind === 'image' }, shared =>
     createLink({
       kind: 'file',
@@ -268,6 +274,7 @@ export async function createFileLink(
       access,
       attemptId: shared.attemptId,
       ...(name ? { name } : {}),
+      ...(host ? { host } : {}),
       file: {
         name: file.name,
         size: file.size,

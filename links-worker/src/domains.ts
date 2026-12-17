@@ -1,0 +1,78 @@
+/**
+ * Personal domains (docs/CUSTOM_DOMAINS_SPEC.md): an account's own domain for
+ * its short links, beside mb.direct. A link made for the domain (`links.host`)
+ * opens at both addresses. The domain opens nothing else, not even its
+ * owner's other links: if it did, anyone holding an mb.direct link could try
+ * its code there and learn whose it is.
+ *
+ * A domain counts only while its row is proven (`verified_at`) and not taken
+ * down (`disabled_at`). Stage 1: the row is written by hand, for a domain in
+ * the same Cloudflare account as the Worker.
+ */
+
+import { HttpError } from './http';
+
+/** As compared and stored: lower-case, and without the root's dot (`mb.direct.` is mb.direct). */
+export function bareHost(host: string): string {
+  return host.toLowerCase().replace(/\.+$/, '');
+}
+
+/**
+ * Whether a request came in on the service's own address: mb.direct (the host
+ * `wrangler dev` passes too), or SITE_ORIGIN's. Any other host is somebody's
+ * domain, or nobody's, and never gets the API, sign-in or every link.
+ */
+export function isServiceHost(env: Env, hostname: string): boolean {
+  const host = bareHost(hostname);
+  return host === 'mb.direct' || host === bareHost(new URL(env.SITE_ORIGIN).hostname);
+}
+
+/** SQL: a `domains` row that counts. */
+const OPEN = 'domains.verified_at IS NOT NULL AND domains.disabled_at IS NULL';
+
+/**
+ * SQL: the row's `host` is a domain that counts and belongs to the row's own
+ * owner. So a domain that's removed closes its links there, one added back
+ * opens them again, and one that changes hands never opens the last owner's.
+ */
+export function onOpenDomain(table: 'links' | 'retired_codes'): string {
+  return `EXISTS (SELECT 1 FROM domains WHERE domains.host = ${table}.host AND domains.owner = ${table}.owner AND ${OPEN})`;
+}
+
+/** Whether a host is a personal domain that counts, so it has a home page. */
+export async function isOpenDomain(env: Env, host: string): Promise<boolean> {
+  return (await env.DB.prepare(`SELECT 1 FROM domains WHERE host = ?1 AND ${OPEN}`).bind(host).first()) !== null;
+}
+
+/**
+ * Whether a host is anyone's proven domain, so no link may go to it. A claim
+ * without proof doesn't count, or claiming somebody's site would stop
+ * everyone linking to it.
+ */
+export async function isProvenDomain(env: Env, host: string): Promise<boolean> {
+  return (
+    (await env.DB.prepare('SELECT 1 FROM domains WHERE host = ?1 AND verified_at IS NOT NULL').bind(host).first()) !== null
+  );
+}
+
+/** An account's domain, as its app sees it. Only an `active` one takes new links. */
+export interface OwnDomain {
+  host: string;
+  state: 'active' | 'inactive';
+}
+
+export async function domainOf(env: Env, oid: string): Promise<OwnDomain | null> {
+  const row = await env.DB.prepare(`SELECT host, (${OPEN}) AS open FROM domains WHERE owner = ?1`)
+    .bind(oid)
+    .first<{ host: string; open: number }>();
+  return row && { host: row.host, state: row.open ? 'active' : 'inactive' };
+}
+
+/** A new link's `host`: the caller's own active domain, or null for mb.direct only. */
+export async function checkLinkHost(env: Env, oid: string, value: unknown): Promise<string | null> {
+  if (value === undefined || value === null) return null;
+  if (typeof value !== 'string') throw new HttpError(400, 'bad-host');
+  const domain = await domainOf(env, oid);
+  if (domain?.state !== 'active' || domain.host !== value) throw new HttpError(409, 'domain-inactive');
+  return domain.host;
+}

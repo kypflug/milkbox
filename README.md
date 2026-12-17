@@ -68,11 +68,18 @@ built as an installable PWA. Live at [milkbox.stuntcamp.app](https://milkbox.stu
   another of your links, stays as it is. The file stays in your OneDrive.
   In a shared chat, only the host can name people on a file, since that's
   whose OneDrive it's in.
+- **A Pro account can have its own domain** for its links, such as
+  `example.link/k7q2xm4p`. For now whoever runs the service sets it up by
+  hand. New links then open there and at `mb.direct`, under the same code or
+  name; you can pick `mb.direct` alone for a link that shouldn't point back
+  to you, since anyone can tell whose domain it's on. Private links still ask
+  people to sign in at `mb.direct`.
 - **What `mb.direct` keeps** for all this: your Microsoft account id and
-  display name and, for each link, the address, text or file details it
-  shows, the addresses of the people it names, the OneDrive address it opens
-  (with the OneDrive ids of the file and its sharing, kept after a revoke
-  until your browser has removed that sharing), and how often it was opened.
+  display name, your own domain if your links use one and, for each link, the
+  address, text or file details it shows, the addresses of the people it
+  names, the OneDrive address it opens (with the OneDrive ids of the file and
+  its sharing, kept after a revoke until your browser has removed that
+  sharing), and how often it was opened.
   It keeps nothing about who opens a link (a visitor's sign-in stays in a
   cookie in their browser), and it never receives your files or a OneDrive
   token. A link holds a copy of its drop as it was when you made it, so
@@ -140,6 +147,12 @@ stuntcamp, so merging still ships nothing:
    migrations, then deploys.
 2. When a release changes both the Worker and the client, deploy the Worker
    first. Every Worker change keeps working with the client that's live.
+
+An account's own domain reaches the Worker by a route added in the Cloudflare
+dashboard, not in `wrangler.toml`. Add the route only once a Worker that
+checks the host is deployed, and delete it before rolling back to one that
+doesn't: [`docs/CUSTOM_DOMAINS_SPEC.md`](docs/CUSTOM_DOMAINS_SPEC.md) has the
+steps.
 
 Secrets live only in Cloudflare (set with `wrangler secret put`) and are
 never committed; a deploy keeps them. The workflow's token is a secret of

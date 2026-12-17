@@ -14,11 +14,11 @@
     an upgrade code or turns Pro on in Settings.
 - The one server is the Milkbox Pro link service in `links-worker/`
   (`mb.direct`). It may hold only what `docs/SHORT_LINKS_SPEC.md` lists:
-  account ids and names, upgrade codes as hashes, and for short links their
-  target, text-drop text and captions, file name/size/type, named emails and
-  open counts. Never file bytes and never a Graph token: Graph tokens stay
-  in the browser, and the Worker never calls Graph. An account that never
-  turns Pro on makes no request to `mb.direct`.
+  account ids and names, upgrade codes as hashes, an account's own domain, and
+  for short links their target, text-drop text and captions, file
+  name/size/type, named emails and open counts. Never file bytes and never a
+  Graph token: Graph tokens stay in the browser, and the Worker never calls
+  Graph. An account that never turns Pro on makes no request to `mb.direct`.
 - Treat Worker responses as untrusted input, validated like OneDrive JSON.
   In the Worker, treat every request as hostile: every `/api/*` call checks
   the links-tier token (signature, `iss`, `tid`, `aud`, `exp`, `scp`);
@@ -26,6 +26,16 @@
   personal is logged (no tokens, emails, codes, account ids or IPs). Pages
   at `mb.direct` show text a link's owner wrote: escape all of it, never
   show who made a link, and keep their CSP to the Worker's own files.
+- The Worker also answers on accounts' own domains
+  (`docs/CUSTOM_DOMAINS_SPEC.md`). It decides by host before path: any host
+  but `mb.direct` (or `SITE_ORIGIN`'s) gets no `/api`, no `/auth`, no CORS
+  and no cookies, set or read, and opens only links made for that domain by
+  the account it belongs to. Any other code there is a plain `404`, since any
+  difference would tell someone holding an `mb.direct` link whose it is. A
+  private link forwards to `mb.direct`. Being on a personal domain does hint
+  at who made a link; that's the owner's choice, per link. Never commit a
+  real personal domain (use `example.link`), and never add a plain route to
+  `wrangler.toml`.
 - People opening a private link sign in to a separate app registration,
   "Milkbox Links" (`openid email`, no API permissions; `profile` too, only
   for "Sign in as its owner"). The Worker checks the ID token (signature,

@@ -1,6 +1,7 @@
 /**
- * The pages visitors see at mb.direct. They show nothing about who made a
- * link: no name, no email. Styles and the one script are the Worker's own
+ * The pages visitors see at mb.direct, and on a personal domain (domains.ts),
+ * which shows its own name in their titles. They show nothing about who made
+ * a link: no name, no email. Styles and the one script are the Worker's own
  * files under /_/ (public/_/), so the CSP allows nothing else, except a file
  * page's image preview, which comes from OneDrive (see http.ts).
  *
@@ -24,6 +25,8 @@ export function escapeHtml(value: string): string {
 const BOTTLE = `<svg viewBox="0 0 24 24" width="1em" height="1em" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M9 3h6M9.5 3v3l-2 3.5V19a2 2 0 0 0 2 2h5a2 2 0 0 0 2-2V9.5l-2-3.5V3"/><path d="M7.5 13h9"/></svg>`;
 
 const MILKBOX_URL = 'https://milkbox.stuntcamp.app';
+/** The service's own name, for pages that aren't on a personal domain. */
+export const SERVICE = 'mb.direct';
 /** A Cloudflare Email Routing alias; where it forwards is never in this repo. */
 const ABUSE_EMAIL = 'abuse@mb.direct';
 
@@ -70,28 +73,45 @@ function shell({ title, body, description, script }: Shell): string {
 <header class="lp-head"><span class="lp-mark">${BOTTLE}</span><span class="lp-brand">Milkbox</span></header>
 ${body}
 </main>
-<footer class="lp-foot">Shared with <a href="${MILKBOX_URL}">Milkbox</a> · <a href="/">mb.direct</a> · <a href="mailto:${ABUSE_EMAIL}">Report abuse</a></footer>
+<footer class="lp-foot">Shared with <a href="${MILKBOX_URL}">Milkbox</a> · <a href="https://${SERVICE}/">${SERVICE}</a> · <a href="mailto:${ABUSE_EMAIL}">Report abuse</a></footer>
 </body>
 </html>
 `;
 }
 
-function message(title: string, lines: string[]): string {
+/** A page that says one thing. `site` is the address it's on: mb.direct, or a personal domain. */
+function message(site: string, title: string, lines: string[]): string {
   return shell({
-    title: `${title} · mb.direct`,
+    title: title === site ? site : `${title} · ${site}`,
     body: `<h1 class="lp-title">${escapeHtml(title)}</h1>\n${lines.map(line => `<p class="lp-message">${line}</p>`).join('\n')}`,
   });
 }
 
-export const HOME_PAGE = message('mb.direct', [
-  `This is where <a href="${MILKBOX_URL}">Milkbox</a> short links live.`,
-  `If a link here is being used for phishing, malware or spam, email <a href="mailto:${ABUSE_EMAIL}">${ABUSE_EMAIL}</a> with the link.`,
-]);
+export function homePage(site: string): string {
+  return message(site, site, [
+    site === SERVICE
+      ? `This is where <a href="${MILKBOX_URL}">Milkbox</a> short links live.`
+      : `This is someone’s own address for short links they make with <a href="${MILKBOX_URL}">Milkbox</a>.`,
+    `If a link here is being used for phishing, malware or spam, email <a href="mailto:${ABUSE_EMAIL}">${ABUSE_EMAIL}</a> with the link.`,
+  ]);
+}
 
-export const NOT_FOUND_PAGE = message('Nothing here', ['There’s no link at this address. Check it and try again.']);
-export const GONE_PAGE = message('This link no longer exists', ['Whoever shared it has taken it down.']);
-export const EXPIRED_PAGE = message('This link has expired', ['Ask whoever shared it for a new one.']);
-export const DISABLED_PAGE = message('This link has been disabled', ['It broke mb.direct’s rules, so it no longer opens.']);
+export function notFoundPage(site: string): string {
+  return message(site, 'Nothing here', ['There’s no link at this address. Check it and try again.']);
+}
+
+export function gonePage(site: string): string {
+  return message(site, 'This link no longer exists', ['Whoever shared it has taken it down.']);
+}
+
+export function expiredPage(site: string): string {
+  return message(site, 'This link has expired', ['Ask whoever shared it for a new one.']);
+}
+
+/** The rules are mb.direct's wherever the link is: Milkbox runs the service. */
+export function disabledPage(site: string): string {
+  return message(site, 'This link has been disabled', [`It broke ${SERVICE}’s rules, so it no longer opens.`]);
+}
 
 /** What every private link shows before sign-in, and all a link preview ever sees of one. */
 export function gatePage(code: string): string {

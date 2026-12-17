@@ -81,6 +81,15 @@ function optionalText(value: unknown, max: number, what: string): string | null 
   return value === null || value === undefined ? null : shortText(value, max, what);
 }
 
+/** A personal domain's host, as it goes into addresses people copy: at least two labels, not an IP address. */
+const DOMAIN = /^(?=.{4,253}$)(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z](?:[a-z0-9-]{0,61}[a-z0-9])$/;
+
+function optionalDomain(value: unknown, what: string): string | null {
+  if (value === null || value === undefined) return null;
+  if (typeof value !== 'string' || !DOMAIN.test(value)) fail(what);
+  return value;
+}
+
 const LAST4 = /^[0-9A-HJKMNP-TV-Z]{4}$/;
 const CODE_ID = /^[0-9A-HJKMNP-TV-Z]{26}$/;
 
@@ -90,6 +99,8 @@ export interface ProStatus {
   admin: boolean;
   code: { last4: string; redeemedAt: number } | null;
   proEndedAt: number | null;
+  /** The account's own domain for its links, if it has one. Only an active one takes new links. */
+  domain: { host: string; state: 'active' | 'inactive' } | null;
 }
 
 export function validateProStatus(value: unknown): ProStatus {
@@ -101,12 +112,21 @@ export function validateProStatus(value: unknown): ProStatus {
     if (!isRecord(value.code) || typeof value.code.last4 !== 'string' || !LAST4.test(value.code.last4)) fail('status');
     code = { last4: value.code.last4, redeemedAt: timestamp(value.code.redeemedAt, 'status') };
   }
+  // A service from before personal domains sends none.
+  let domain: ProStatus['domain'] = null;
+  if (value.domain !== undefined && value.domain !== null) {
+    const host = isRecord(value.domain) ? optionalDomain(value.domain.host, 'status') : null;
+    if (!isRecord(value.domain) || host === null || typeof value.domain.state !== 'string') fail('status');
+    // Any other state, from a later service, is one that takes no new links.
+    domain = { host, state: value.domain.state === 'active' ? 'active' : 'inactive' };
+  }
   return {
     pro: value.pro,
     source,
     admin: value.admin,
     code,
     proEndedAt: optionalTimestamp(value.proEndedAt, 'status'),
+    domain,
   };
 }
 
@@ -246,6 +266,8 @@ export interface ShortLinkFile {
 /** One of the account's short links, as mb.direct describes it to its owner. */
 export interface ShortLink {
   code: string;
+  /** The owner's domain, if the link opens there too and the domain works now; null for mb.direct only. */
+  host: string | null;
   /** A name the owner chose, rather than a random code. */
   custom: boolean;
   dropId: string;
@@ -271,14 +293,14 @@ export interface ShortLink {
   file: ShortLinkFile | null;
 }
 
-/** The address a link is shared as. */
-export function shortUrlFor(code: string): string {
-  return `${LINKS_ORIGIN}/${code}`;
+/** The address a link is shared as: on the owner's domain if it's there, otherwise at mb.direct. */
+export function shortUrlFor(link: Pick<ShortLink, 'code' | 'host'>): string {
+  return `${link.host === null ? LINKS_ORIGIN : `https://${link.host}`}/${link.code}`;
 }
 
 /** The same, without the scheme, for showing. */
-export function shortUrlLabel(code: string): string {
-  return shortUrlFor(code).replace(/^https?:\/\//, '');
+export function shortUrlLabel(link: Pick<ShortLink, 'code' | 'host'>): string {
+  return shortUrlFor(link).replace(/^https?:\/\//, '');
 }
 
 export function validateShortLink(value: unknown): ShortLink {
@@ -302,6 +324,8 @@ export function validateShortLink(value: unknown): ShortLink {
   );
   return {
     code,
+    // A service from before personal domains sends none.
+    host: optionalDomain(value.host, 'link'),
     custom: value.custom,
     dropId,
     scopeId,
@@ -399,6 +423,8 @@ export type NewShortLink = {
   scopeId: string;
   /** A custom name, or none for a random code. */
   name?: string;
+  /** The account's own active domain, for a link that opens there too; none for mb.direct only. */
+  host?: string;
   access: LinkAccess;
 } & (
   | { kind: 'url'; url: string }
@@ -415,6 +441,7 @@ export async function createShortLink(input: NewShortLink): Promise<ShortLink> {
     dropId: input.dropId,
     scopeId: input.scopeId,
     ...(input.name ? { name: input.name } : {}),
+    ...(input.host ? { host: input.host } : {}),
     ...(input.kind === 'url'
       ? { url: input.url }
       : input.kind === 'text'

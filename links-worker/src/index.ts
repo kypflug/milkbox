@@ -3,12 +3,17 @@
  * Pro entitlement and upgrade codes, and short links: public and private
  * URL, text and file links, with visitor sign-in for private ones.
  *
+ * It also answers on personal domains (docs/CUSTOM_DOMAINS_SPEC.md), which get
+ * a small site of their own: which site a request is for is settled by its
+ * host, before its path is looked at.
+ *
  * The Worker never calls Graph and never sees a Graph token. It logs nothing
  * personal: no tokens, emails, codes, account ids or IPs.
  */
 
 import { deleteMe, getMe, listCodes, mintCode, pruneRedeemAttempts, redeem, revokeCode } from './api';
-import { corsHeaders, errorJson, HttpError, noContent, page, text, withHeaders } from './http';
+import { bareHost, isOpenDomain, isServiceHost } from './domains';
+import { corsHeaders, errorJson, HttpError, noContent, page, redirect, text, withHeaders } from './http';
 import { bearer, verifyCreatorToken } from './jwt';
 import {
   changeAccess,
@@ -22,7 +27,7 @@ import {
   reportPermissions,
 } from './links';
 import { codeFromPath } from './names';
-import { HOME_PAGE, NOT_FOUND_PAGE } from './pages';
+import { homePage, notFoundPage, SERVICE } from './pages';
 import { resolve } from './resolve';
 import { finishSignIn, signOut, startSignIn } from './visitors';
 
@@ -106,10 +111,10 @@ function securityTxt(): string {
 }
 
 /** The landing pages' own files (public/_/), served through the Worker so they get its headers. */
-async function asset(request: Request, env: Env): Promise<Response> {
+async function asset(request: Request, env: Env, site: string): Promise<Response> {
   const response = await env.ASSETS.fetch(request);
   // A 304 is a browser's cached copy still being good, not a missing file.
-  if (!response.ok && response.status !== 304) return page(NOT_FOUND_PAGE, 404);
+  if (!response.ok && response.status !== 304) return page(notFoundPage(site), 404);
   return withHeaders(response, { 'X-Content-Type-Options': 'nosniff', 'Cache-Control': 'public, max-age=3600' });
 }
 
@@ -119,24 +124,58 @@ async function site(request: Request, env: Env, ctx: ExecutionContext, url: URL)
     if (request.method === 'POST') return finishSignIn(request, env);
     return new Response(null, { status: 405, headers: { Allow: 'POST', 'Cache-Control': 'no-store' } });
   }
-  if (request.method !== 'GET' && request.method !== 'HEAD') {
-    return new Response(null, { status: 405, headers: { Allow: 'GET, HEAD', 'Cache-Control': 'no-store' } });
-  }
+  if (!isRead(request)) return readOnly();
   let response: Response;
-  if (url.pathname === '/') response = page(HOME_PAGE);
+  if (url.pathname === '/') response = page(homePage(SERVICE));
   else if (url.pathname === '/.well-known/security.txt') response = text(securityTxt());
-  else if (url.pathname.startsWith('/_/')) response = await asset(request, env);
+  else if (url.pathname.startsWith('/_/')) response = await asset(request, env, SERVICE);
   else if (url.pathname === '/auth/start') response = await startSignIn(request, env);
   else if (url.pathname === '/auth/signout') response = signOut(request);
   else {
     const code = codeFromPath(url.pathname);
-    response = code ? await resolve(request, env, ctx, code) : page(NOT_FOUND_PAGE, 404);
+    response = code ? await resolve(request, env, ctx, code, null) : page(notFoundPage(SERVICE), 404);
+  }
+  return request.method === 'HEAD' ? new Response(null, response) : response;
+}
+
+function isRead(request: Request): boolean {
+  return request.method === 'GET' || request.method === 'HEAD';
+}
+
+function readOnly(): Response {
+  return new Response(null, { status: 405, headers: { Allow: 'GET, HEAD', 'Cache-Control': 'no-store' } });
+}
+
+// ─── a personal domain's site ───
+
+/** The service's own pages, which a personal domain sends on to mb.direct. */
+const SERVICE_PAGES = new Set(['/.well-known/security.txt', '/privacy', '/terms']);
+
+/**
+ * Any host but mb.direct: the links made for it, a home page, and the pages'
+ * own files. No API, no sign-in, no cookies. A host that isn't an active
+ * domain gets 404s (and those files, so the 404 page has its styles).
+ */
+async function personalSite(request: Request, env: Env, ctx: ExecutionContext, url: URL): Promise<Response> {
+  if (!isRead(request)) return readOnly();
+  const host = bareHost(url.hostname);
+  const path = url.pathname;
+  let response: Response;
+  if (path.startsWith('/_/')) response = await asset(request, env, host);
+  else if (path === '/' || SERVICE_PAGES.has(path)) {
+    if (!(await isOpenDomain(env, host))) response = page(notFoundPage(host), 404);
+    else response = path === '/' ? page(homePage(host)) : redirect(`${env.SITE_ORIGIN}${path}`);
+  } else {
+    const code = codeFromPath(path);
+    response = code ? await resolve(request, env, ctx, code, host) : page(notFoundPage(host), 404);
   }
   return request.method === 'HEAD' ? new Response(null, response) : response;
 }
 
 /** Once a browser has seen mb.direct over HTTPS, it never tries plain HTTP. */
 const HSTS = { 'Strict-Transport-Security': 'max-age=31536000' };
+/** A day on a personal domain, so its owner can take it elsewhere, even to a plain HTTP site. */
+const PERSONAL_HSTS = { 'Strict-Transport-Security': 'max-age=86400' };
 const LOCAL_HOSTS = new Set(['localhost', '127.0.0.1']);
 
 export default {
@@ -148,9 +187,12 @@ export default {
       url.protocol = 'https:';
       return new Response(null, { status: 308, headers: { Location: url.toString(), 'Cache-Control': 'max-age=86400' } });
     }
-    const response =
-      url.pathname === '/api' || url.pathname.startsWith('/api/') ? await api(request, env, url) : await site(request, env, ctx, url);
-    return url.protocol === 'https:' ? withHeaders(response, HSTS) : response;
+    const service = isServiceHost(env, url.hostname);
+    let response: Response;
+    if (!service) response = await personalSite(request, env, ctx, url);
+    else if (url.pathname === '/api' || url.pathname.startsWith('/api/')) response = await api(request, env, url);
+    else response = await site(request, env, ctx, url);
+    return url.protocol === 'https:' ? withHeaders(response, service ? HSTS : PERSONAL_HSTS) : response;
   },
 
   async scheduled(_controller, env): Promise<void> {

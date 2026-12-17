@@ -1,8 +1,9 @@
 # Spec: your own domain for short links (Milkbox Pro)
 
-Status: proposed 2026-12-16. Names and links already made were decided that
-day (see "Decisions"). Nothing is built, and building stage 1 needs its own
-go-ahead once phase 4 has shipped. Builds on
+Status: designed 2026-12-16; names and links already made were decided that
+day (see "Decisions"). Stage 1 was built on 2026-12-17, on phase 4 as it
+shipped, and isn't deployed yet: it needs the steps under "Manual steps".
+Stage 2 is only a design. Builds on
 [SHORT_LINKS_SPEC.md](SHORT_LINKS_SPEC.md), through its phase 4.
 `example.link` stands for the personal domain everywhere in this file; the
 real one never goes in this repository.
@@ -66,7 +67,8 @@ this design's recommendation.
 | `/api/*`, `/auth/*` | Served | `404` |
 
 A host that is neither `mb.direct` nor an active domain gets `404` for
-everything. An unknown host is never treated as `mb.direct`.
+everything but `/_/*`, so that page has its styles. An unknown host is never
+treated as `mb.direct`.
 
 ### Why a link has to be made for the domain
 
@@ -77,9 +79,9 @@ link, but anyone holding `mb.direct/k7q2xm4p` could try
 `example.link`.
 
 So each link records the domain it was made for, if any, and the domain
-answers `404` for the rest. That's also why links already made stay off it. Using the domain is a deliberate choice, made
-per link, with the domain as the default. A link on your domain is publicly
-yours at both addresses.
+answers `404` for the rest. That's also why links already made stay off it.
+Using the domain is a deliberate choice, made per link, with the domain as
+the default. A link on your domain is publicly yours at both addresses.
 
 ### Why private links go to `mb.direct`
 
@@ -103,12 +105,13 @@ anyway.
 
 ## Data model
 
-One migration, all additive, so the Worker that's live keeps working. It
-takes the next free number: `0004` if stage 1 ships before phase 5.
+One migration, `0005_domains.sql`, all additive, so the Worker that's live
+keeps working.
 
 ```sql
 CREATE TABLE domains (
-  host             TEXT NOT NULL,     -- lower-case ASCII (punycode), no trailing dot
+  host             TEXT NOT NULL      -- lower-case ASCII (punycode)
+    CHECK (host GLOB '[a-z0-9]*.*[a-z0-9]' AND host NOT GLOB '*[^a-z0-9.-]*'),
   owner            TEXT NOT NULL,     -- oid
   created_at       INTEGER NOT NULL,
   verified_at      INTEGER,           -- null: claimed, not proven, serves nothing
@@ -129,26 +132,32 @@ ALTER TABLE retired_codes ADD COLUMN host TEXT;  -- so a revoked link answers 41
 ```
 
 Like migration 0002, it has the later stage's columns from the start, so
-stage 2 adds behaviour. The schema, the lookup below and the rules about who
-can claim what were run against the real migrations in a local SQLite
-database on 2026-12-16.
+stage 2 adds behaviour. In stage 1 the row is typed by hand, so the `CHECK`
+refuses a host that could never match a request: a capital, a scheme, a path,
+a port or a trailing dot.
 
-**Lookup on a personal domain.** The join makes the isolation a property of
-the query: the link must be on this host, and the host must be proven and
-belong to the link's owner.
+**Lookup on a personal domain.** The isolation is part of the query: the link
+must be on this host, and the host must be proven and belong to the link's
+owner.
 
 ```sql
 SELECT … FROM links
-JOIN domains ON domains.host = links.host AND domains.owner = links.owner
-WHERE links.code = ?1 AND links.host = ?2
-  AND domains.verified_at IS NOT NULL AND domains.disabled_at IS NULL
+WHERE code = ?1 AND host = ?2
+  AND EXISTS (SELECT 1 FROM domains
+              WHERE domains.host = links.host AND domains.owner = links.owner
+                AND domains.verified_at IS NOT NULL AND domains.disabled_at IS NULL)
 ```
+
+That `EXISTS` is one function (`onOpenDomain()` in `domains.ts`), used for
+retired codes and for the `host` the app is told, too, so what the app shows
+can't disagree with what opens.
 
 - **`mb.direct`'s own lookup doesn't change.**
 - **`retired_codes`:** a revoke copies the link's `host`. On a personal
-  domain only rows with that `host` answer `410`, because answering for any
-  retired code would reveal whose it was. Wherever the Worker blanks
-  `owner` there (an erase, the 30-day prune), it blanks `host` too.
+  domain only rows with that `host` answer `410`, and only its owner's,
+  because answering for any retired code would reveal whose it was. Wherever
+  the Worker blanks `owner` there (an erase, the 30-day prune), it blanks
+  `host` too.
 - **Names:** reserved names, the 3 to 32 character rule and the 30-day hold
   are unchanged, and apply once for both addresses.
 - **Removing a domain** keeps `links.host`, so adding it back brings the
@@ -184,8 +193,8 @@ Stage 1:
 
 | Call | Change |
 | --- | --- |
-| `GET /api/me` | Adds `domain: { host, state }` when the account has one. Older apps ignore it. |
-| `POST /api/links` | Takes an optional `host`. It must be the caller's active domain, or `409 domain-inactive`. Without it the link is on `mb.direct` only, so older apps behave as before. |
+| `GET /api/me`, `POST /api/redeem` | Add `domain: { host, state }` when the account has one. `state` is `active` or `inactive` (unproven or disabled); the app treats any other value, from a later Worker, as inactive. Older apps ignore it. |
+| `POST /api/links` | Takes an optional `host`. It must be the caller's active domain, or `409 domain-inactive` (`400 bad-host` if it isn't text). Without it the link is on `mb.direct` only, so older apps behave as before. |
 | `GET /api/links` and other link answers | Add `host`: the domain the link is on if that domain is working, otherwise `null`. The app shows `host ?? 'mb.direct'` and needs no logic of its own. |
 | `DELETE /api/me` | Also deletes the account's `domains` row, in the same transaction. |
 
@@ -215,7 +224,11 @@ Pro gains one line in stage 2, "Use your own domain".
   to you.
 - **Copy, Share, QR and labels** use the address the link was made with.
 - **Settings › Pro**, stage 1, read-only: "Your domain: example.link. New
-  links use it, and they work at mb.direct too."
+  links use it, and they work at mb.direct too." If it's unproven or
+  disabled: "Your domain, example.link, isn't working with Milkbox right
+  now. Your links still work at mb.direct."
+- **Delete all my links** (or my data) says the domain goes too, "until it's
+  added again". In stage 1 that means running manual step 4 again.
 
 **Stage 2 setup**, in the same place:
 
@@ -317,16 +330,21 @@ serving by accident: without a `domains` row, the Worker answers `404`.
 
 ### Stage 1: your domain
 
+Built 2026-12-17.
+
 Worker:
 
-- The migration.
+- The migration, and `domains.ts`: which hosts are the service's own, the SQL
+  condition above, the account's domain, and the checks on a new link's
+  `host` and target.
 - `index.ts`: split by host, then by path. The personal site is a short
   function: home, `/_/`, redirects for the service's own pages, codes.
-- `resolve.ts`: the joined lookup, and `302` for private links.
+- `resolve.ts`: the lookup above, and `302` for private links.
 - `links.ts`: accept and store `host`, return the effective one, copy it to
   `retired_codes`, extend `checkTarget()`.
 - `api.ts`: `domain` in `/api/me`; delete the row on erase.
-- `pages.ts`: titles, home page and footer per host.
+- `pages.ts`: titles and home page per host, and a footer that always links
+  to `mb.direct`.
 
 App:
 
@@ -338,7 +356,8 @@ There's no setup screen: you add the row once by hand.
 
 **Compatibility.** The app that's live ignores the new fields, makes links
 without `host`, and shows every link's `mb.direct` address, which works. A
-new app on the old Worker sees no `domain` and shows nothing.
+new app on the old Worker sees no `domain` and shows nothing. The old Worker
+also runs on the new schema, as it does for a moment in each deploy.
 
 ### Stage 2: any Pro user
 
@@ -353,8 +372,9 @@ and one row. That's also the cheapest way to run the trial below.
 
 ### With phases 4 and 5
 
-- **Phase 4 ships first.** Stage 1 changes the private-link gate's code and
-  relies on `SITE_ORIGIN`.
+- **Phase 4 shipped first.** Stage 1 changes the private-link gate's code and
+  relies on `SITE_ORIGIN`. Visitors without an account id, which phase 4 came
+  to allow, make no difference here: they sign in at `mb.direct`.
 - **Stage 1 fits before or after phase 5.** They touch different things, so
   before is fine and gets your domain sooner. Phase 5's edit propagation
   gets the new target rule free, since it goes through `checkTarget()`.
@@ -365,12 +385,13 @@ and one row. That's also the cheapest way to run the trial below.
 
 ### Stage 1
 
-Order matters. **Deploy the Worker before step 2.** Today's Worker doesn't
-look at the host, so if the domain reached it first, every Milkbox user's
-links would open on it.
+Order matters. **Deploy the Worker before adding the route (step 3).** The
+Worker from before stage 1 doesn't look at the host, so if the domain reached
+it first, every Milkbox user's links would open on it.
 
 1. Deploy the stage 1 Worker with the usual workflow. It applies the
-   migration.
+   migration. Check that it finished, and that one of your links still opens
+   at `mb.direct`.
 2. In the Cloudflare dashboard, on the `example.link` zone:
    - **DNS › Records:** delete any `A`, `AAAA` or `CNAME` on the root, then
      add `AAAA`, name `@`, address `100::`, proxied. It's a placeholder; no
@@ -378,7 +399,10 @@ links would open on it.
    - **SSL/TLS › Edge Certificates:** check that the certificate is active,
      and set the minimum TLS version to 1.2, as on `mb.direct`.
 3. **Workers & Pages › milkbox-links › Settings › Domains & Routes › Add ›
-   Route:** zone `example.link`, pattern `example.link/*`.
+   Route:** zone `example.link`, pattern `example.link/*`. The domain now
+   answers "Nothing here", with the domain's name in the tab. If one of your
+   `mb.direct` codes opens there instead, the old Worker is still running:
+   delete the route and go back to step 1.
 4. **D1 › milkbox-links › Console.** Use the code of any link you've made;
    this finds your account without handling its id:
 
@@ -388,16 +412,23 @@ links would open on it.
    FROM links WHERE code = 'your-code';
    ```
 
-   This only records the domain. The link you name, and every other link
-   already made, stays on `mb.direct` only.
+   It should say one row was written. None means the code is wrong, and a
+   `CHECK` error means the domain isn't typed as above. This only records the
+   domain. The link you name, and every other link already made, stays on
+   `mb.direct` only. `https://example.link/` now shows its home page.
 
-5. Move the app's pin as usual, and reload Milkbox.
+5. Move the app's pin as usual, and reload Milkbox. Settings › Pro shows the
+   domain.
 
 Azure: nothing. GitHub's deploy token: nothing, because the deploy never
 touches the second zone.
 
 **Rolling back** to a Worker from before stage 1 means deleting the route
 first, for the same reason as the order above.
+
+**Taking the domain away** is deleting its row (`DELETE FROM domains WHERE
+host = 'example.link'`), then the route. The links keep working at
+`mb.direct`, and open on the domain again if it's put back.
 
 ### Stage 2, once
 
@@ -478,7 +509,14 @@ account.
 
 ## Verification
 
-Stage 1:
+Stage 1. Run locally on 2026-12-17 against the real Worker in `workerd`, with
+all five migrations in a local D1 and only Microsoft's signing keys stubbed:
+1 to 8, 10, 11 and 12 passed, 8 with the live app's own API client. The link
+sheet and Settings ran in a browser against the same Worker, with sign-in
+stubbed. What only production can show: 9 for real (locally, a restart), that
+the DNS record, certificate and route bring `example.link` to the Worker, a
+real Microsoft sign-in after the forward in 3, a file link with a real file,
+and Share on a phone.
 
 1. A new link made with the domain selected opens at both addresses; Copy,
    Share and the QR code give `example.link`.
@@ -502,8 +540,10 @@ Stage 1:
     address selected, and so is a 2-character name.
 12. `git grep` finds the real domain nowhere.
 
-Locally, `wrangler dev` has a `--host` option, which should let the personal
-site be tested without any DNS.
+To see the personal site locally without any DNS, add a `domains` row to the
+local D1 (`npx wrangler d1 execute milkbox-links --local --command "…"`) and
+run `npm run dev -- --host example.link`: `http://localhost:8787` is then that
+domain. Without `--host` it's `mb.direct`.
 
 Stage 2 adds:
 
