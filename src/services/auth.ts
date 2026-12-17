@@ -8,7 +8,7 @@ import {
   CacheLookupPolicy,
   AuthError,
 } from '@azure/msal-browser';
-import { backupMsalCache, clearMsalCacheBackup } from './msal-cache-backup';
+import { backupMsalCache, clearMsalCacheBackup, signOutBegun } from './msal-cache-backup';
 import { CLIENT_ID, ACCOUNT_HINT_KEY, LINKS_SCOPE } from './auth-config';
 
 const REDIRECT_URI = window.location.origin + '/';
@@ -415,6 +415,7 @@ export async function findLinksConsent(): Promise<boolean | null> {
   } catch (err) {
     if (!isRefusal(err)) throw err;
   }
+  if (signOutBegun()) return null;
   // A session that has run out can be refused in the same words as a missing
   // permission. If the session still renews, it was the permission.
   try {

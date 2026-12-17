@@ -26,6 +26,7 @@ import {
   type ProStatus,
 } from './links-api';
 import { eraseWithReleases } from './link-sharing';
+import { signOutBegun } from './msal-cache-backup';
 import { clearPendingAction, getPendingAction, setPendingAction, type PendingAction } from './pending-actions';
 import { showToast } from '../components/toast';
 
@@ -80,7 +81,7 @@ async function save(record: ProRecord): Promise<void> {
   notify();
 }
 
-/** When Microsoft or mb.direct last answered. Not reaching them doesn't count, so the next chance tries again. */
+/** When Microsoft or mb.direct last answered, or 0 if they couldn't be reached since: the next chance tries again. */
 let lastRefresh = 0;
 let refreshing: Promise<ProRecord | null> | null = null;
 /** Whether the latest refresh left Microsoft alone, for a no it gave lately. */
@@ -124,6 +125,8 @@ async function findPro(started: number, now: boolean): Promise<ProRecord | null>
       if (allowed === false) await putSetting(ASKED_KEY, Date.now());
       return null;
     }
+    // An earlier no is out of date, and mustn't hold back a retry of what follows.
+    if (asked) await putSetting(ASKED_KEY, null);
     const status = await fetchProStatus();
     lastRefresh = Date.now();
     if (!refreshMayWrite(started)) return getProRecord();
@@ -132,7 +135,7 @@ async function findPro(started: number, now: boolean): Promise<ProRecord | null>
     return record;
   } catch (err) {
     // Not a no: the next launch, focus or reconnect asks again.
-    if (isAnswer(err)) lastRefresh = Date.now();
+    lastRefresh = isAnswer(err) ? Date.now() : 0;
     console.debug('[Pro] Check failed:', err instanceof Error ? err.message : err);
     return null;
   }
@@ -141,9 +144,12 @@ async function findPro(started: number, now: boolean): Promise<ProRecord | null>
 /**
  * Re-read the entitlement from mb.direct, only for an account that turned
  * Pro on; on a device that doesn't know of it yet, find out (`now`: even if
- * it asked lately). Network failures keep the cached record.
+ * it asked lately). Network failures keep the cached record. Does nothing
+ * once a sign-out has begun, here or in another tab: its tokens are about to
+ * be cleared, and new ones could outlive that.
  */
 export function refreshPro({ now = false } = {}): Promise<ProRecord | null> {
+  if (signOutBegun()) return Promise.resolve(null);
   if (refreshing && now) {
     // One that's under way may be held back by a recent no; this one isn't.
     return refreshing.then((record) => (heldBack ? refreshPro({ now }) : record));
@@ -162,7 +168,7 @@ export function refreshPro({ now = false } = {}): Promise<ProRecord | null> {
         await save(next);
         return next;
       } catch (err) {
-        if (isAnswer(err)) lastRefresh = Date.now();
+        lastRefresh = isAnswer(err) ? Date.now() : 0;
         if (err instanceof ConsentRequiredError) {
           if (!refreshMayWrite(started)) return getProRecord();
           const next: ProRecord = { ...current, consentLost: true };

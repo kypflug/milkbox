@@ -191,8 +191,9 @@ const stampAtLoad = revocationStamp();
  * than the stamp, and a page that was suspended gets it later still). The
  * token cache this page would snapshot is the session being signed out, so
  * it writes no more snapshots, and none it had under way lifts the mark.
+ * Nor should a background check ask for tokens then (see refreshPro).
  */
-function signOutBegun(): boolean {
+export function signOutBegun(): boolean {
   return backupsDisabled || revocationStamp() !== stampAtLoad;
 }
 
