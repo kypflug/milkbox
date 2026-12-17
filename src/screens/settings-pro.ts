@@ -45,10 +45,10 @@ export const PRO_SECTIONS_HTML = `
 export const PRO_ABOUT_HTML = `
           <p class="settings-hint" data-pro-about hidden>
             Pro is the exception: Milkbox’s link service at <span class="settings-mono">mb.direct</span>
-            keeps your account id and name and, for each short link, the address it goes to, the text it
-            shows, or a file’s name, size and caption and the OneDrive address it opens, with the OneDrive
-            ids of its sharing until that’s removed (the file itself stays in your OneDrive), and the email
-            addresses of the people a private link names.
+            keeps your account id and name, your own domain if your links use one and, for each short
+            link, the address it goes to, the text it shows, or a file’s name, size and caption and the
+            OneDrive address it opens, with the OneDrive ids of its sharing until that’s removed (the file
+            itself stays in your OneDrive), and the email addresses of the people a private link names.
             Links keep working, even if you delete their drops or this folder, until you revoke them or
             delete them all in Settings › Pro; only a file link’s file can’t be opened once its drop is
             deleted. When you delete them all, the id stays only on the upgrade code you redeemed,
@@ -118,13 +118,26 @@ function linkRowHtml(link: ShortLink): string {
   return `
     <li class="settings-code-row" data-link-code="${escapeAttr(link.code)}">
       <div class="settings-code-main">
-        <span class="settings-code-label settings-mono">${escapeHtml(shortUrlLabel(link.code))}</span>
+        <span class="settings-code-label settings-mono">${escapeHtml(shortUrlLabel(link))}</span>
         <span class="settings-code-status">${escapeHtml(`${linkWhat(link)} · ${visibility}`)}</span>
         <span class="settings-code-status">${escapeHtml(linkActivity(link))}</span>
       </div>
       <button class="settings-button settings-button-danger settings-button-small" type="button"
-              data-link-revoke="${escapeAttr(link.code)}" data-link-created="${link.createdAt}"${link.custom ? ' data-link-custom' : ''}>Revoke</button>
+              data-link-revoke="${escapeAttr(link.code)}" data-link-created="${link.createdAt}"
+              data-link-host="${escapeAttr(link.host ?? '')}"${link.custom ? ' data-link-custom' : ''}>Revoke</button>
     </li>`;
+}
+
+/** The account's own domain for its links, if it has one. Read-only: it's added by hand (docs/CUSTOM_DOMAINS_SPEC.md). */
+function domainHtml(record: ProRecord): string {
+  const { domain } = record.status;
+  if (!domain) return '';
+  const host = `<span class="settings-mono">${escapeHtml(domain.host)}</span>`;
+  const text =
+    domain.state === 'active'
+      ? `Your domain: ${host}. New links use it, and they work at mb.direct too.`
+      : `Your domain, ${host}, isn’t working with Milkbox right now. Your links still work at mb.direct.`;
+  return `<p class="settings-hint" data-pro-domain>${text}</p>`;
 }
 
 /** Your links, and the button that erases what mb.direct keeps. */
@@ -177,6 +190,7 @@ function proBodyHtml(record: ProRecord | null, links: ShortLink[]): string {
   }
   return `
     <p class="settings-pro-status">${escapeHtml(statusLine(record))}</p>
+    ${domainHtml(record)}
     ${linksHtml(record, links)}`;
 }
 
@@ -259,6 +273,8 @@ export function mountProSettings(panel: HTMLElement): ProSettingsApi {
   const about = panel.querySelector<HTMLElement>('[data-pro-about]');
 
   let drawnKey = '';
+  /** The account's own domain as last drawn: erasing the account takes it too. */
+  let domain: string | null = null;
   let busy = false;
   let minted: MintedCode | null = null;
   /** The codes on screen, by id, and the cursor for the page after them. */
@@ -311,6 +327,7 @@ export function mountProSettings(panel: HTMLElement): ProSettingsApi {
             // name remade elsewhere differs only in createdAt.
             links: links.map(link => [
               link.code,
+              link.host,
               link.createdAt,
               link.custom,
               link.kind,
@@ -332,6 +349,7 @@ export function mountProSettings(panel: HTMLElement): ProSettingsApi {
       drawnKey = key;
       drawProBody(record, links);
     }
+    domain = record?.status.domain?.host ?? null;
     if (about) about.hidden = !record;
     const admin = Boolean(record?.status.admin && !record.consentLost);
     if (admin && adminSection.hidden) {
@@ -456,12 +474,13 @@ export function mountProSettings(panel: HTMLElement): ProSettingsApi {
     if (!button || !panel.contains(button)) return;
 
     const action = button.dataset.proAction;
+    const domainToo = domain ? ` ${domain} stops working with Milkbox too, until it’s added again.` : '';
     if (action === 'turn-on') {
       void startTurnOn(button);
       return;
     }
     if (action === 'delete') {
-      if (!confirm('Delete what mb.direct keeps for this account? A code you redeemed stays yours, so Pro stays on.')) return;
+      if (!confirm(`Delete what mb.direct keeps for this account?${domainToo} A code you redeemed stays yours, so Pro stays on.`)) return;
       void run(button, async () => {
         await deleteProData();
         showToast('Deleted your data at mb.direct');
@@ -471,7 +490,7 @@ export function mountProSettings(panel: HTMLElement): ProSettingsApi {
     if (action === 'delete-links') {
       const count = proBody.querySelectorAll('[data-link-revoke]').length;
       const what = count === 1 ? 'your link' : `all ${count} of your links`;
-      if (!confirm(`Delete ${what} and what mb.direct keeps for this account? They stop working at once. A code you redeemed stays yours, so Pro stays on.`)) return;
+      if (!confirm(`Delete ${what} and what mb.direct keeps for this account? They stop working at once.${domainToo} A code you redeemed stays yours, so Pro stays on.`)) return;
       void run(button, async () => {
         try {
           await deleteAllLinks();
@@ -488,7 +507,8 @@ export function mountProSettings(panel: HTMLElement): ProSettingsApi {
     if (linkCode) {
       // The row's own link, by name and when it was made: a custom name can be made again.
       const link = { code: linkCode, createdAt: Number(button.dataset.linkCreated) };
-      if (!confirm(revokePrompt({ code: linkCode, custom: button.dataset.linkCustom !== undefined }))) return;
+      const shown = { code: linkCode, host: button.dataset.linkHost || null, custom: button.dataset.linkCustom !== undefined };
+      if (!confirm(revokePrompt(shown))) return;
       void run(button, async () => {
         try {
           await revokeLink(link);

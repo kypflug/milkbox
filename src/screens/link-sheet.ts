@@ -5,8 +5,10 @@
  * it and how often it was opened, Access and Revoke. A new link is public
  * ("Anyone with the link") or private ("Only people I name", by address),
  * with an optional custom name checked as it's typed; Access changes that
- * choice later. Making or changing a link needs a connection; nothing is
- * queued. Everything mb.direct returns is escaped before it's drawn.
+ * choice later. An account with its own domain picks where a new link's
+ * address is: there (it opens at mb.direct too) or at mb.direct only. Making
+ * or changing a link needs a connection; nothing is queued. Everything
+ * mb.direct returns is escaped before it's drawn.
  *
  * A file or image drop's link also puts OneDrive permissions on the file
  * (a sharing link, or an invite per person), which needs the share tier:
@@ -37,6 +39,7 @@ import {
   createFileLink,
   createLink,
   isLive,
+  linkDomain,
   linksForDrop,
   onLinksChange,
   refreshLinks,
@@ -44,6 +47,7 @@ import {
   sameLink,
   withChanged,
 } from '../services/links';
+import { getProRecord, onProChange, refreshPro } from '../services/pro';
 import type { DropMeta } from '../types';
 import { escapeAttr, escapeHtml } from '../utils/storage';
 import { openModal } from './chat-sheets';
@@ -51,6 +55,8 @@ import { openModal } from './chat-sheets';
 /** As the service: 3–32 of a–z, 0–9 and -, letter or digit at each end, no "--". */
 const NAME_SHAPE = /^[a-z0-9][a-z0-9-]{1,30}[a-z0-9]$/;
 const NAME_CHECK_DELAY_MS = 350;
+/** What comes before a link's name at mb.direct. */
+const MB_DIRECT_PREFIX = escapeHtml(shortUrlLabel({ code: '', host: null }));
 
 /** Plain-language copy for a failed link call. */
 export function describeLinkError(err: unknown): string {
@@ -69,7 +75,7 @@ export function describeLinkError(err: unknown): string {
       case 'not-pro':
         return 'This account isn’t Pro any more, so it can’t make links.';
       case 'self-link':
-        return 'This drop already points at mb.direct.';
+        return 'This drop already points at a Milkbox short link.';
       case 'bad-url':
         return 'mb.direct can only link to http and https addresses without a username or password.';
       case 'rate-limited':
@@ -92,6 +98,8 @@ export function describeLinkError(err: unknown): string {
         return 'This drop’s file has changed since the link was made. Make a new link instead.';
       case 'attempt-cancelled':
         return 'That didn’t go through. Try again.';
+      case 'domain-inactive':
+        return 'Your own domain isn’t working with Milkbox right now. You can make this link at mb.direct instead.';
       default:
         return `mb.direct couldn’t do that (error ${err.status}). Try again.`;
     }
@@ -146,11 +154,11 @@ export function linkAudience(link: Pick<ShortLink, 'visibility' | 'allowedEmails
 }
 
 /** The confirm before a revoke: a random code is gone for good, a custom name is held for 30 days. */
-export function revokePrompt(link: Pick<ShortLink, 'code' | 'custom'>): string {
+export function revokePrompt(link: Pick<ShortLink, 'code' | 'host' | 'custom'>): string {
   const after = link.custom
     ? 'Its name stays yours for 30 days, then anyone can take it.'
     : 'Its address won’t be used again.';
-  return `Revoke ${shortUrlLabel(link.code)}? It stops working at once. ${after}`;
+  return `Revoke ${shortUrlLabel(link)}? It stops working at once. ${after}`;
 }
 
 function nameProblemText(check: NameCheck): string {
@@ -376,7 +384,8 @@ export function showLinkSheet(drop: DropMeta, scopeId: string): void {
       ${accessPickerHtml('new')}
       <label class="chat-field-label" for="linkNameInput">Custom name (optional)</label>
       <div class="link-name-row">
-        <span class="link-name-prefix">${escapeHtml(shortUrlLabel(''))}</span>
+        <span class="link-name-prefix" data-name-prefix>${MB_DIRECT_PREFIX}</span>
+        <select class="link-name-prefix link-name-host" name="host" aria-label="Address" hidden></select>
         <input class="chat-field-input link-name-input" id="linkNameInput" name="name" type="text" maxlength="32"
                autocomplete="off" autocapitalize="none" spellcheck="false" enterkeyhint="go" placeholder="random code">
       </div>
@@ -397,6 +406,8 @@ export function showLinkSheet(drop: DropMeta, scopeId: string): void {
   const another = body.querySelector<HTMLElement>('[data-link-another]')!;
   const form = body.querySelector<HTMLFormElement>('[data-link-create]')!;
   const nameInput = form.querySelector<HTMLInputElement>('input[name="name"]')!;
+  const namePrefix = form.querySelector<HTMLElement>('[data-name-prefix]')!;
+  const hostSelect = form.querySelector<HTMLSelectElement>('select[name="host"]')!;
   const nameStatus = form.querySelector<HTMLElement>('[data-name-status]')!;
   const offline = form.querySelector<HTMLElement>('[data-offline]')!;
   const createButton = form.querySelector<HTMLButtonElement>('[data-action="create"]')!;
@@ -408,7 +419,9 @@ export function showLinkSheet(drop: DropMeta, scopeId: string): void {
   const saveButton = accessForm.querySelector<HTMLButtonElement>('[data-action="save-access"]')!;
 
   let links: ShortLink[] = [];
+  /** The link the QR code is for, by code, and the address in it. */
   let qrFor: string | null = null;
+  let qrUrl: string | null = null;
   let creating = false;
   /** The link whose access is being changed, if any. */
   let editing: ShortLink | null = null;
@@ -427,6 +440,7 @@ export function showLinkSheet(drop: DropMeta, scopeId: string): void {
   function cleanup(): void {
     clearTimeout(checkTimer);
     unsubscribeLinks();
+    unsubscribePro();
     window.removeEventListener('online', onOnline);
     window.removeEventListener('offline', onOffline);
   }
@@ -436,7 +450,7 @@ export function showLinkSheet(drop: DropMeta, scopeId: string): void {
     return `
       <li class="link-row" data-code="${code}">
         <div class="link-row-main">
-          <span class="link-row-url">${escapeHtml(shortUrlLabel(link.code))}</span>
+          <span class="link-row-url">${escapeHtml(shortUrlLabel(link))}</span>
           <span class="link-row-meta">${escapeHtml(`${linkAudience(link)} · ${linkActivity(link)}`)}</span>
         </div>
         <div class="link-row-actions">
@@ -453,15 +467,16 @@ export function showLinkSheet(drop: DropMeta, scopeId: string): void {
       </li>`;
   }
 
-  async function showQr(code: string | null): Promise<void> {
-    qrFor = code;
-    qr.hidden = code === null;
+  async function showQr(link: ShortLink | null): Promise<void> {
+    qrFor = link?.code ?? null;
+    qrUrl = link && shortUrlFor(link);
+    qr.hidden = link === null;
     for (const button of list.querySelectorAll<HTMLElement>('[data-link-action="qr"]')) {
-      button.setAttribute('aria-pressed', String(button.dataset.code === code));
+      button.setAttribute('aria-pressed', String(button.dataset.code === qrFor));
     }
-    if (!code) return;
+    if (!qrUrl) return;
     try {
-      await QRCode.toCanvas(canvas, shortUrlFor(code), { width: 200, margin: 1 });
+      await QRCode.toCanvas(canvas, qrUrl, { width: 200, margin: 1 });
     } catch (err) {
       console.warn('[Links] QR render failed:', err);
       qr.hidden = true;
@@ -480,9 +495,33 @@ export function showLinkSheet(drop: DropMeta, scopeId: string): void {
     another.hidden = showForm || editing !== null || links.length === 0;
     // The editor takes the QR code's place, so it's in view.
     if (editing) void showQr(null);
-    else if (!links.some(link => link.code === qrFor)) void showQr(links[0]?.code ?? null);
+    else {
+      // Drawn again if its address changed: the owner's domain came or went.
+      const shown = links.find(link => link.code === qrFor) ?? links[0] ?? null;
+      if (!shown || shown.code !== qrFor || shortUrlFor(shown) !== qrUrl) void showQr(shown);
+    }
     updateCreate();
     updateSave();
+  }
+
+  // ─── where its address is ───
+
+  /**
+   * An account with its own domain gets a choice of address before the name,
+   * its domain first. mb.direct alone is for a link that shouldn't point
+   * back to them. Redrawn only when the domain comes or goes, so a refresh
+   * doesn't undo a choice.
+   */
+  let domain: string | null = null;
+  async function drawHosts(): Promise<void> {
+    const now = linkDomain(await getProRecord());
+    if (now === domain) return;
+    domain = now;
+    hostSelect.innerHTML = domain
+      ? `<option value="${escapeAttr(domain)}" selected>${escapeHtml(domain)}/</option><option value="">${MB_DIRECT_PREFIX}</option>`
+      : '';
+    hostSelect.hidden = !domain;
+    namePrefix.hidden = domain !== null;
   }
 
   // ─── the custom name ───
@@ -625,9 +664,11 @@ export function showLinkSheet(drop: DropMeta, scopeId: string): void {
     updateBusy();
     try {
       const name = typedName();
-      const base = { dropId: drop.id, scopeId, access, ...(name ? { name } : {}) };
+      const host = hostSelect.value;
+      const opts = { access, ...(name ? { name } : {}), ...(host ? { host } : {}) };
+      const base = { dropId: drop.id, scopeId, ...opts };
       const link = isFile
-        ? await createFileLink(drop, scopeId, { access, ...(name ? { name } : {}) })
+        ? await createFileLink(drop, scopeId, opts)
         : drop.kind === 'link'
           ? await createLink({ ...base, kind: 'url', url: drop.url ?? '' })
           : await createLink({ ...base, kind: 'text', text: drop.text ?? '' });
@@ -636,12 +677,15 @@ export function showLinkSheet(drop: DropMeta, scopeId: string): void {
       nameState = { name: '', check: null };
       nameStatus.textContent = '';
       picker.set({ visibility: 'public' });
+      hostSelect.value = domain ?? '';
       intro.textContent = createIntro(drop, false);
       qrFor = null;
       draw({ showForm: false });
       showToast('Link created');
     } catch (err) {
       failed(err, picker);
+      // The domain went since the last refresh: ask again, and the choice goes with it.
+      if (err instanceof LinksHttpError && err.code === 'domain-inactive') void refreshPro();
     } finally {
       creating = false;
       updateBusy();
@@ -658,7 +702,7 @@ export function showLinkSheet(drop: DropMeta, scopeId: string): void {
 
   function openAccess(link: ShortLink): void {
     editing = link;
-    accessLegend.textContent = `Who can open ${shortUrlLabel(link.code)}?`;
+    accessLegend.textContent = `Who can open ${shortUrlLabel(link)}?`;
     accessFile.hidden = link.kind !== 'file';
     accessPicker.set(link.visibility === 'private' ? { visibility: 'private', emails: link.allowedEmails } : { visibility: 'public' });
     draw();
@@ -707,8 +751,9 @@ export function showLinkSheet(drop: DropMeta, scopeId: string): void {
   list.addEventListener('click', async event => {
     const button = (event.target as HTMLElement).closest<HTMLButtonElement>('[data-link-action]');
     const code = button?.dataset.code;
-    if (!button || !code || button.disabled) return;
-    const url = shortUrlFor(code);
+    const row = links.find(other => other.code === code);
+    if (!button || !row || button.disabled) return;
+    const url = shortUrlFor(row);
     switch (button.dataset.linkAction) {
       case 'copy':
         try {
@@ -726,7 +771,7 @@ export function showLinkSheet(drop: DropMeta, scopeId: string): void {
         }
         break;
       case 'qr':
-        await showQr(qrFor === code ? null : code);
+        await showQr(qrFor === code ? null : row);
         break;
       case 'access': {
         const link = links.find(other => other.code === code && String(other.createdAt) === button.dataset.created);
@@ -775,8 +820,11 @@ export function showLinkSheet(drop: DropMeta, scopeId: string): void {
     draw({ showForm: !form.hidden || links.length === 0 });
   }
   const unsubscribeLinks = onLinksChange(() => void reload());
+  const unsubscribePro = onProChange(() => void drawHosts());
 
   void (async () => {
+    // Before the form is shown, so it opens with the right address in it.
+    await drawHosts();
     if (isFile && !(await ownsFiles(scopeId))) {
       picker.hostOnly();
       accessPicker.hostOnly();

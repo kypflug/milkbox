@@ -19,10 +19,13 @@
  * Every change to that table is in the same transaction as the change to
  * `links` it follows from. This Worker never calls Graph.
  *
- * The client builds a link's address from its code and its own idea of the
- * service's origin, so nothing here depends on the host a request came in on.
+ * A link made for its owner's personal domain has that in `host`, and opens
+ * there as well as at mb.direct (domains.ts). Codes and names are one set,
+ * whatever the address. The client builds a link's address from its code and
+ * `host`, or its own idea of the service's origin.
  */
 
+import { bareHost, checkLinkHost, isProvenDomain, onOpenDomain } from './domains';
 import { HttpError, json, noContent, readJsonObject } from './http';
 import { EMAIL, MAX_EMAIL, type Creator } from './jwt';
 import { nameProblem, newRandomCode } from './names';
@@ -94,6 +97,7 @@ interface LinkRow {
   file_name: string | null;
   file_size: number | null;
   file_mime: string | null;
+  host: string | null;
 }
 
 /** One OneDrive permission a file link uses, as listed in its `od_permissions`. */
@@ -176,6 +180,7 @@ function permissionIdsOf(value: string | null): string[] {
 function linkView(row: LinkRow) {
   return {
     code: row.code,
+    host: row.host,
     custom: row.custom === 1,
     dropId: row.drop_id,
     scopeId: row.scope_id,
@@ -196,9 +201,11 @@ function linkView(row: LinkRow) {
   };
 }
 
+/** `host` is the personal domain the link opens on now: null if it was made for none, or that one's off. */
 const VIEW_COLUMNS = `code, custom, drop_id, scope_id, kind, visibility, allowed_emails, target_url,
        substr(text, 1, ${EXCERPT_CHARS}) AS excerpt, created_at, updated_at, expires_at, opens,
-       last_opened_at, frozen_at, disabled_at, disabled_reason, file_name, file_size, file_mime`;
+       last_opened_at, frozen_at, disabled_at, disabled_reason, file_name, file_size, file_mime,
+       CASE WHEN ${onOpenDomain('links')} THEN host END AS host`;
 const SELECT_VIEW = `SELECT ${VIEW_COLUMNS} FROM links`;
 
 async function requirePro(env: Env, creator: Creator): Promise<void> {
@@ -207,8 +214,12 @@ async function requirePro(env: Env, creator: Creator): Promise<void> {
 
 // ─── input ───
 
-/** A URL target: http(s) only, no credentials, never mb.direct itself. Stored as parsed. */
-function checkTarget(value: unknown, request: Request): string {
+/**
+ * A URL target: http(s) only, no credentials, never mb.direct itself or
+ * anyone's personal domain (a chain of short links hides where it goes).
+ * Stored as parsed.
+ */
+async function checkTarget(env: Env, value: unknown, request: Request): Promise<string> {
   if (typeof value !== 'string' || value.length === 0 || value.length > MAX_URL) throw new HttpError(400, 'bad-url');
   let url: URL;
   try {
@@ -219,14 +230,14 @@ function checkTarget(value: unknown, request: Request): string {
   if (url.protocol !== 'https:' && url.protocol !== 'http:') throw new HttpError(400, 'bad-url');
   // `https://bank.example@evil.example` reads as the bank and goes to evil.
   if (url.username || url.password) throw new HttpError(400, 'bad-url');
-  // `mb.direct.` (fully qualified, with the root's dot) is mb.direct too.
-  const bare = (host: string) => host.toLowerCase().replace(/\.+$/, '');
-  const host = bare(url.hostname);
+  const host = bareHost(url.hostname);
   const self = new URL(request.url);
-  if (host === 'mb.direct' || host.endsWith('.mb.direct') || (host === bare(self.hostname) && url.port === self.port)) {
+  if (host === 'mb.direct' || host.endsWith('.mb.direct') || (host === bareHost(self.hostname) && url.port === self.port)) {
     throw new HttpError(400, 'self-link');
   }
   if (url.href.length > MAX_URL) throw new HttpError(400, 'bad-url');
+  // Only that exact host: the rest of somebody's domain is ordinary pages.
+  if (await isProvenDomain(env, host)) throw new HttpError(400, 'self-link');
   return url.href;
 }
 
@@ -396,6 +407,8 @@ async function countCreate(env: Env, oid: string, now: number): Promise<number> 
 
 interface NewLink {
   owner: string;
+  /** The owner's personal domain, to open there too; null for mb.direct only. */
+  host: string | null;
   dropId: string;
   scopeId: string;
   kind: 'url' | 'text' | 'file';
@@ -422,8 +435,9 @@ interface NewLink {
 function insertLink(env: Env, code: string, custom: boolean, link: NewLink): D1PreparedStatement {
   return env.DB.prepare(
     `INSERT INTO links (code, custom, owner, drop_id, scope_id, kind, visibility, target_url, text, created_at, updated_at,
-                        embed_url, file_name, file_size, file_mime, od_item_id, od_permissions, allowed_emails, write_id)
-     SELECT ?1, ?2, ?3, ?4, ?5, ?6, ?17, ?7, ?8, ?9, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?18, ?19
+                        embed_url, file_name, file_size, file_mime, od_item_id, od_permissions, allowed_emails, write_id,
+                        host)
+     SELECT ?1, ?2, ?3, ?4, ?5, ?6, ?17, ?7, ?8, ?9, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?18, ?19, ?20
      WHERE NOT EXISTS (SELECT 1 FROM retired_codes WHERE code = ?1)
        AND NOT EXISTS (SELECT 1 FROM link_attempts WHERE owner = ?3 AND attempt_id = ?16)
      RETURNING ${VIEW_COLUMNS}`,
@@ -447,6 +461,7 @@ function insertLink(env: Env, code: string, custom: boolean, link: NewLink): D1P
     link.access.visibility,
     link.access.visibility === 'private' ? JSON.stringify(link.access.emails) : null,
     link.writeId,
+    link.host,
   );
 }
 
@@ -584,10 +599,12 @@ async function insertNamed(env: Env, name: string, link: NewLink): Promise<LinkR
 
 /**
  * POST /api/links { kind, visibility, allowedEmails?, dropId, scopeId, name?,
- * url | text | file, attemptId?, text? } → 201 with the link. A private
- * link names 1–25 people by address; a private file link has an invite on
- * the file for each. A file link's `text` is its caption, and `attemptId`
- * names the create (see link_attempts).
+ * host?, url | text | file, attemptId?, text? } → 201 with the link. A
+ * private link names 1–25 people by address; a private file link has an
+ * invite on the file for each. A file link's `text` is its caption, and
+ * `attemptId` names the create (see link_attempts). `host` is the caller's
+ * personal domain, for a link that opens there too; without it (or from an
+ * app that doesn't know about them) it opens at mb.direct only.
  */
 export async function createLink(request: Request, env: Env, creator: Creator): Promise<Response> {
   await requirePro(env, creator);
@@ -609,10 +626,11 @@ export async function createLink(request: Request, env: Env, creator: Creator): 
   }
   const link: NewLink = {
     owner: creator.oid,
+    host: await checkLinkHost(env, creator.oid, body.host),
     dropId: body.dropId,
     scopeId: body.scopeId,
     kind,
-    target: kind === 'url' ? checkTarget(body.url, request) : file ? file.viewUrl : null,
+    target: kind === 'url' ? await checkTarget(env, body.url, request) : file ? file.viewUrl : null,
     text: kind === 'text' ? checkText(body.text) : kind === 'file' ? checkCaption(body.text) : null,
     access,
     file: null,
@@ -752,8 +770,8 @@ export async function deleteLink(env: Env, creator: Creator, rawCode: string, re
     ),
     bind(
       env.DB.prepare(
-        `INSERT OR REPLACE INTO retired_codes (code, owner, custom, retired_at)
-         SELECT code, owner, custom, ?3 FROM links WHERE ${REVOKED}`,
+        `INSERT OR REPLACE INTO retired_codes (code, owner, custom, retired_at, host)
+         SELECT code, owner, custom, ?3, host FROM links WHERE ${REVOKED}`,
       ),
     ),
     bind(env.DB.prepare(`DELETE FROM links WHERE ${REVOKED}`)),
@@ -1043,7 +1061,8 @@ export const ERASE_ALLOWED = '(?2 = 1 OR NOT EXISTS (SELECT 1 FROM od_permission
 
 /**
  * Every link of the account, retired (never reissued) and deleted, and the
- * account's id blanked on codes it retired before: part of DELETE /api/me.
+ * account's id and domain blanked on every code it retired: part of DELETE
+ * /api/me.
  * Every OneDrive permission Milkbox made for the account's links is
  * released, not forgotten: it stays on the list of releases until the
  * client confirms it's gone from OneDrive, so an erase whose answer is lost
@@ -1060,7 +1079,7 @@ export function eraseLinksStatements(env: Env, oid: string, now: number, release
        SELECT code, '', custom, ?3 FROM links WHERE owner = ?1 AND ${ERASE_ALLOWED}`,
     ).bind(oid, removes, now),
     env.DB.prepare(`DELETE FROM links WHERE owner = ?1 AND ${ERASE_ALLOWED}`).bind(oid, removes),
-    env.DB.prepare(`UPDATE retired_codes SET owner = '' WHERE owner = ?1 AND ${ERASE_ALLOWED}`).bind(oid, removes),
+    env.DB.prepare(`UPDATE retired_codes SET owner = '', host = NULL WHERE owner = ?1 AND ${ERASE_ALLOWED}`).bind(oid, removes),
     env.DB.prepare(`DELETE FROM od_permissions WHERE owner = ?1 AND adopted = 1 AND ${ERASE_ALLOWED}`).bind(oid, removes),
     // Every one, its timestamp new: the 30 days count from the erase.
     env.DB.prepare(`UPDATE od_permissions SET released_at = ?3 WHERE owner = ?1 AND ${ERASE_ALLOWED}`).bind(oid, removes, now),
@@ -1080,8 +1099,9 @@ export function erasedReleases(rows: unknown[]): Release[] {
 /**
  * Daily: create counters and attempts past their day go, custom names past
  * their hold are freed, a retired random code (kept forever, so it's never
- * issued again) stops naming its owner, and an erased account's OneDrive
- * permissions are forgotten 30 days on, whether or not its app removed them.
+ * issued again) stops naming its owner and their domain, and an erased
+ * account's OneDrive permissions are forgotten 30 days on, whether or not its
+ * app removed them.
  */
 export async function pruneLinks(env: Env, now = Date.now()): Promise<void> {
   await env.DB.batch([
@@ -1093,7 +1113,7 @@ export async function pruneLinks(env: Env, now = Date.now()): Promise<void> {
     ).bind(now - NAME_HOLD_MS),
     env.DB.prepare('DELETE FROM retired_codes WHERE custom = 1 AND retired_at <= ?1').bind(now - NAME_HOLD_MS),
     env.DB.prepare(
-      "UPDATE retired_codes SET owner = '' WHERE custom = 0 AND owner != '' AND retired_at <= ?1",
+      "UPDATE retired_codes SET owner = '', host = NULL WHERE custom = 0 AND owner != '' AND retired_at <= ?1",
     ).bind(now - NAME_HOLD_MS),
   ]);
 }

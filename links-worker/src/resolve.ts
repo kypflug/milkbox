@@ -5,10 +5,25 @@
  * nothing about it. An opened link counts once per real visit: not for HEAD,
  * not for a browser's prefetch, not for link-preview bots, and for a private
  * link only once it opens.
+ *
+ * On a personal domain (domains.ts) only links made for it open, and a
+ * private one goes to mb.direct: sign-in and its cookie exist only there.
  */
 
+import { onOpenDomain } from './domains';
 import { page, redirect } from './http';
-import { DISABLED_PAGE, EXPIRED_PAGE, GONE_PAGE, NOT_FOUND_PAGE, deniedPage, filePage, gatePage, textPage, type SignedIn } from './pages';
+import {
+  deniedPage,
+  disabledPage,
+  expiredPage,
+  filePage,
+  gatePage,
+  gonePage,
+  notFoundPage,
+  SERVICE,
+  textPage,
+  type SignedIn,
+} from './pages';
 import type { Visitor } from './jwt';
 import { readSession } from './visitors';
 
@@ -57,23 +72,40 @@ function mayOpen(row: Resolved, visitor: Visitor): boolean {
   }
 }
 
-export async function resolve(request: Request, env: Env, ctx: ExecutionContext, code: string): Promise<Response> {
+/** `domain`: the personal domain the request came in on, or null for mb.direct. */
+export async function resolve(
+  request: Request,
+  env: Env,
+  ctx: ExecutionContext,
+  code: string,
+  domain: string | null,
+): Promise<Response> {
+  // Any code opens at mb.direct. On a personal domain the query itself is
+  // what keeps it to links made for that domain, by the account it belongs to.
+  const here = (table: 'links' | 'retired_codes') => (domain === null ? '' : ` AND host = ?2 AND ${onOpenDomain(table)}`);
+  const keys = domain === null ? [code] : [code, domain];
+  const site = domain ?? SERVICE;
   const row = await env.DB.prepare(
     `SELECT owner, kind, visibility, allowed_emails, target_url, text, embed_url, file_name, file_size, file_mime,
             expires_at, disabled_at, created_at
-     FROM links WHERE code = ?1`,
+     FROM links WHERE code = ?1${here('links')}`,
   )
-    .bind(code)
+    .bind(...keys)
     .first<Resolved>();
   if (!row) {
-    const retired = await env.DB.prepare('SELECT 1 FROM retired_codes WHERE code = ?1').bind(code).first();
-    return page(retired ? GONE_PAGE : NOT_FOUND_PAGE, retired ? 410 : 404);
+    const retired = await env.DB.prepare(`SELECT 1 FROM retired_codes WHERE code = ?1${here('retired_codes')}`)
+      .bind(...keys)
+      .first();
+    return retired ? page(gonePage(site), 410) : page(notFoundPage(site), 404);
   }
-  if (row.disabled_at !== null) return page(DISABLED_PAGE, 410);
+  if (row.disabled_at !== null) return page(disabledPage(site), 410);
   const now = Date.now();
-  if (row.expires_at !== null && row.expires_at <= now) return page(EXPIRED_PAGE, 410);
+  if (row.expires_at !== null && row.expires_at <= now) return page(expiredPage(site), 410);
   let signedIn: SignedIn | null = null;
   if (row.visibility === 'private') {
+    // Nothing is read or set here: whoever runs a personal domain could
+    // point it elsewhere and collect any cookie its visitors' browsers send.
+    if (domain !== null) return redirect(`${env.SITE_ORIGIN}/${code}`);
     const visitor = await readSession(request, env);
     if (!visitor) return page(gatePage(code));
     if (!mayOpen(row, visitor)) return page(deniedPage(code, visitor), 403);
@@ -97,7 +129,7 @@ export async function resolve(request: Request, env: Env, ctx: ExecutionContext,
       200,
       { preview },
     );
-  } else return page(NOT_FOUND_PAGE, 404);
+  } else return page(notFoundPage(site), 404);
 
   if (isVisit(request)) {
     // The count is for the link this visit saw: a custom name revoked and

@@ -4,7 +4,8 @@ Status: in progress. Decisions taken 2026-12-14. All five spikes ran on
 2026-12-14 and 2026-12-15, and their results are folded in below (summary in
 "Spikes"). Phase 1 (upgrade codes) and phase 2 (public URL and text links)
 shipped on 2026-12-15; phase 3 (public file links) is built (see
-"Implementation phases").
+"Implementation phases"). A Pro user's own domain for their links has its own
+spec, [CUSTOM_DOMAINS_SPEC.md](CUSTOM_DOMAINS_SPEC.md).
 
 ## Summary
 
@@ -29,11 +30,11 @@ admin mints in Settings, shares however they like, and can revoke.
 | Question | Decision |
 | --- | --- |
 | Is there a server? | Yes: one Cloudflare Worker + D1 database, Milkbox's first. |
-| What may it hold? | Pointers (code → URL or OneDrive sharing link), text-drop bodies and captions, file name/size/type, the OneDrive ids of a file link's file and sharing links (kept after a revoke until the client has deleted them), owner id, named emails, open counts. **Never file bytes, never a Graph token.** |
+| What may it hold? | Pointers (code → URL or OneDrive sharing link), text-drop bodies and captions, file name/size/type, the OneDrive ids of a file link's file and sharing links (kept after a revoke until the client has deleted them), owner id, the owner's own domain if their links use one, named emails, open counts. **Never file bytes, never a Graph token.** |
 | What "private" means | Named people. The Worker checks the visitor's Microsoft sign-in against the list; for files, OneDrive also enforces it with a per-person invite. |
 | Pro gating | Allowlist plus one-account upgrade codes, revocable. No billing. |
 | Code admin | An Admin section in Settings, shown only to admin accounts. |
-| Address | `mb.direct`, its own domain, kept off `stuntcamp.app` so abuse reports can't touch the other stunt apps. |
+| Address | `mb.direct`, its own domain, kept off `stuntcamp.app` so abuse reports can't touch the other stunt apps. A link can also open on its owner's own domain, with the same code or name ([CUSTOM_DOMAINS_SPEC.md](CUSTOM_DOMAINS_SPEC.md)). |
 | Link names | Random 8-character codes, or a custom name the owner picks, in v1. |
 | File links land on | A Milkbox landing page on the short domain, handing off to OneDrive. |
 | Analytics | An open count and last-opened time per link. Milkbox keeps no IPs, referrers or visitor ids. |
@@ -457,7 +458,8 @@ CREATE TABLE links (
   frozen_at       INTEGER,          -- pro ended
   disabled_at     INTEGER,          -- admin takedown
   disabled_reason TEXT,
-  write_id        TEXT              -- from migration 0004: the create or change that last wrote it
+  write_id        TEXT,             -- from migration 0004: the create or change that last wrote it
+  host            TEXT              -- from migration 0005: the owner's domain it also opens on
 );
 CREATE INDEX links_by_owner ON links(owner, created_at);
 CREATE INDEX links_by_drop  ON links(owner, drop_id);
@@ -467,8 +469,12 @@ CREATE TABLE retired_codes (
   code            TEXT PRIMARY KEY,
   owner           TEXT NOT NULL,
   custom          INTEGER NOT NULL,
-  retired_at      INTEGER NOT NULL
+  retired_at      INTEGER NOT NULL,
+  host            TEXT              -- from migration 0005: as the link's; blanked when owner is
 );
+
+-- From migration 0005: `domains`, the accounts' own domains. See
+-- CUSTOM_DOMAINS_SPEC.md, "Data model".
 
 -- From phase 3 (migration 0003): one row per OneDrive permission an
 -- account's file links use, or used and the client hasn't deleted yet
@@ -517,17 +523,17 @@ Milkbox API: JSON, CORS allowing only `https://milkbox.stuntcamp.app` and
 
 | Method & path | Does |
 | --- | --- |
-| `GET /api/me` | `{ pro, source: 'allowlist'\|'code'\|'admin'\|null, admin, code?: { last4, redeemedAt }, proEndedAt? }`. Read-only: checking from another device never re-creates an erased account. The account row is written on a successful redeem or a mint (and, from phase 2, a link). |
+| `GET /api/me` | `{ pro, source: 'allowlist'\|'code'\|'admin'\|null, admin, code?: { last4, redeemedAt }, proEndedAt?, domain?: { host, state } }`. Read-only: checking from another device never re-creates an erased account. The account row is written on a successful redeem or a mint (and, from phase 2, a link). |
 | `POST /api/redeem` `{ code }` | Bind the code to the caller → the same body as `/api/me`. Errors: `invalid-code` (400 malformed, 404 unknown or revoked), `code-used` (409), `code-expired` (410), `already-pro` (409, code not spent), `rate-limited` (429). |
-| `GET /api/links[?before=<cursor>]` | The caller's links, newest first, 500 a page → `{ links, next }`; the cursor is `<createdAt>.<code>`. Every field except `od_*`, with the text cut to a 200-character `excerpt` (the client has the drop). The first page also has `pendingReleases`, how many permissions are on the list of releases. Pro or not, so a frozen link can still be seen and revoked. |
+| `GET /api/links[?before=<cursor>]` | The caller's links, newest first, 500 a page → `{ links, next }`; the cursor is `<createdAt>.<code>`. Every field except `od_*`, with `host` only while that domain works, with the text cut to a 200-character `excerpt` (the client has the drop). The first page also has `pendingReleases`, how many permissions are on the list of releases. Pro or not, so a frozen link can still be seen and revoked. |
 | `GET /api/names/:name` | `{ available, reason? }` for a custom name: taken, reserved, held, or malformed. Pro only, 60 a minute per account. |
-| `POST /api/links` | Create. Body: `kind, visibility, dropId, scopeId, name?, url \| text \| file{ name, size, mime, driveId?, itemId, viewUrl, embedUrl?, permissions: [{ permissionId, kind, created }] }, attemptId (file), allowedEmails?, expiresAt?`, with a file's caption as `text` → `201` with the link as `GET /api/links` describes it. The client builds the address from the code and its own idea of the service's origin, so local development links point at `wrangler dev`. Pro only. A taken `name` is a `409` (`name-taken`, or `name-held` within someone else's 30 days). Private: `allowedEmails` is 1–25 addresses, lower-cased, no repeats (`400 bad-emails`); a private file link's permissions are one `invite` per address, `{ permissionId, kind: 'invite', email, created }`, with no embed URL. |
+| `POST /api/links` | Create. Body: `kind, visibility, dropId, scopeId, name?, url \| text \| file{ name, size, mime, driveId?, itemId, viewUrl, embedUrl?, permissions: [{ permissionId, kind, created }] }, attemptId (file), allowedEmails?, expiresAt?, host?`, with a file's caption as `text` → `201` with the link as `GET /api/links` describes it. The client builds the address from the code and the link's `host`, or without one its own idea of the service's origin, so local development links point at `wrangler dev`. `host` is the caller's own active domain, or `409 domain-inactive`. Pro only. A taken `name` is a `409` (`name-taken`, or `name-held` within someone else's 30 days). Private: `allowedEmails` is 1–25 addresses, lower-cased, no repeats (`400 bad-emails`); a private file link's permissions are one `invite` per address, `{ permissionId, kind: 'invite', email, created }`, with no embed URL. |
 | `PATCH /api/links/:code?created=<createdAt>` | Change who can open it: `{ visibility, allowedEmails?, updatedAt, attemptId? , file? }` → `{ link, release }`. `updatedAt` is the link as the client last saw it; a different one is `409 link-changed` (another device changed it) and nothing changes. A file link sends `file` as for a create (every permission it's to use from now on) and an `attemptId`; its old permissions that no live link uses join the list of releases in the same transaction, and `release` is that list. Owner + Pro, not frozen (`403 link-frozen`) or disabled (`409 link-disabled`); counts toward the daily creates. Editing text, URL, caption and expiry comes in phase 5. |
 | `DELETE /api/links/:code[?created=<createdAt>]&release=1` | Delete. Owner, always allowed. Returns `{ release: [{ scopeId, driveId, itemId, permissionId }] }`: the account's list of releases, with this link's permissions on it unless another live link of the owner uses them or they were adopted, for the client to delete. A retry gets the list again. Without `release=1` (a client from before phase 3, which would drop the list), a file link answers `409 update-app` and stays. `created` pins the link: an owner can revoke a custom name and make it again, and a revoke aimed at the old link leaves the new one alone (the old one counts as already revoked). |
 | `GET /api/releases` | `{ release }`: the account's list of releases, oldest first, 100 at a time (every answer that carries the list does the same); the client confirms a page and asks again. |
 | `POST /api/releases/done` `{ release: [{ itemId, permissionId }] }` | The client deleted these from OneDrive (or found them gone): off the list. One a new link has taken back meanwhile stays. |
 | `POST /api/releases` `{ attemptId, scopeId, driveId?, itemId, permissionIds }` | The client made these (0–25) for a create or a change of access that failed or went unanswered. In one transaction the create's attempt is cancelled (if it lands later, it's refused with `409 attempt-cancelled`), the permissions are marked Milkbox's (never adopted), and those no live link lists join the list → `{ release }`. Not Pro-only, but each report counts toward the daily 200 creates, and an account with 1,000 releases waiting gets `429 too-many-releases`. |
-| `DELETE /api/me?release=1` | Erase the caller: every link (retired, not reissued) and the account row. A redeemed code stays bound, so erasing data doesn't end pro. Every permission Milkbox made for the account's links is released, not forgotten, so an erase whose answer is lost loses nothing; adopted ones are forgotten. Returns `{ release }`, for the client to delete and confirm as after a revoke. The cron deletes an erased account's rows 30 days on. Without `release=1`, an account with any permission Milkbox made gets `409 update-app` and nothing is erased; the check is in the erase's transaction. |
+| `DELETE /api/me?release=1` | Erase the caller: every link (retired, not reissued), their own domain and the account row. A redeemed code stays bound, so erasing data doesn't end pro. Every permission Milkbox made for the account's links is released, not forgotten, so an erase whose answer is lost loses nothing; adopted ones are forgotten. Returns `{ release }`, for the client to delete and confirm as after a revoke. The cron deletes an erased account's rows 30 days on. Without `release=1`, an account with any permission Milkbox made gets `409 update-app` and nothing is erased; the check is in the erase's transaction. |
 | `POST /api/admin/codes` | Mint `{ label?, expiresAt? }` → `{ id, code, label, expiresAt }` (plaintext only here). `expiresAt` defaults to 30 days, `null` means never, at most a year. |
 | `GET /api/admin/codes[?before=<id>]` | Newest first, 100 a page, with status and redeemer name → `{ codes, next }`; `next` is the cursor for the page after, or null. Settings › Admin shows "Show older codes" while there's one. |
 | `POST /api/admin/codes/:id/revoke` | Revoke `{ disableLinks? }`; freezes the redeemer's links, or disables them all. |
@@ -536,12 +542,14 @@ Milkbox API: JSON, CORS allowing only `https://milkbox.stuntcamp.app` and
 
 Public: `GET /<code>`, `GET /auth/start`, `POST /auth/callback`,
 `GET /auth/signout`, `GET /` (a one-line page linking to Milkbox),
-`GET /.well-known/security.txt`.
+`GET /.well-known/security.txt`. All of this is on `mb.direct` only. On any
+other host the Worker serves just the links made for that domain, and no
+`/api` or `/auth` (CUSTOM_DOMAINS_SPEC.md).
 
-Input limits mirror `validate-drop.ts` (URL ≤ 2 048, text ≤ 65 536, name ≤
-255, mime ≤ 128). URL targets must be `http:` or `https:` and must not point
-at the short domain itself. At most 25 named emails per link. Creates are
-capped at 200 per account per day.
+Input limits mirror `validate-drop.ts` (URL ≤ 2 048, text ≤ 65 536, name ≤ 255,
+mime ≤ 128). URL targets must be `http:` or `https:` and must not point at the
+short domain itself, or at anyone's proven domain. At most 25 named emails per
+link. Creates are capped at 200 per account per day.
 
 ## Milkbox client changes
 
@@ -731,6 +739,12 @@ say that a private link's named addresses are stored, and that a file gets
 an invite for each person; the review rules allow `invite` beside
 `createLink` and add a visitor sign-in rule; the consent interstitial's file
 variant covers invites.
+
+**Done with personal domains** (CUSTOM_DOMAINS_SPEC.md, stage 1): the README,
+the About line and the review rules say the service keeps an account's own
+domain, and that a link on one points back to its owner, who chose it;
+`SECURITY.md` takes abuse reports for links there; and the README's
+deployment steps say how such a domain reaches the Worker.
 
 ## Public repository
 

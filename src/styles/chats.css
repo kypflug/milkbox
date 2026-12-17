@@ -577,6 +577,22 @@
   white-space: nowrap;
 }
 
+/* The same place, as a choice: the account's own domain or mb.direct. */
+.link-name-host {
+  max-width: 60%;
+  padding: 0 2px 0 7px;
+  border: none;
+  background: transparent;
+  color: var(--ink-2);
+  text-overflow: ellipsis;
+  cursor: pointer;
+}
+
+/* Drawn inside: the row clips what's outside it. */
+.link-name-host:focus-visible {
+  outline-offset: -2px;
+}
+
 .link-name-row .link-name-input {
   flex: 1;
   min-width: 0;

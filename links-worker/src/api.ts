@@ -5,10 +5,11 @@
  */
 
 import { canonicalCode, displayCode, hashCode, newCodeBody, ulid } from './codes';
+import { domainOf, type OwnDomain } from './domains';
 import { HttpError, json, noContent, readJsonObject } from './http';
 import type { Creator } from './jwt';
 import { ERASE_ALLOWED, ERASE_BLOCKED, ERASE_RELEASES, eraseLinksStatements, erasedReleases, removesReleases } from './links';
-import { entitlement, isAdmin, touchAccount } from './pro';
+import { entitlement, isAdmin, touchAccount, type Entitlement } from './pro';
 
 const DAY_MS = 86_400_000;
 const REDEEM_WINDOW_MS = 10 * 60_000;
@@ -18,6 +19,12 @@ const MAX_CODE_EXPIRY_MS = 366 * DAY_MS;
 const LABEL_MAX = 60;
 const CODE_ID = /^[0-9A-HJKMNP-TV-Z]{26}$/;
 
+/** What an account is, for its app: Pro or not, and its personal domain if it has one. */
+async function accountView(env: Env, oid: string): Promise<Entitlement & { domain?: OwnDomain }> {
+  const [status, domain] = await Promise.all([entitlement(env, oid), domainOf(env, oid)]);
+  return domain ? { ...status, domain } : status;
+}
+
 /**
  * GET /api/me — what this account is. Read-only: an account row is written
  * only when there's something to keep (a redeemed or minted code, or a
@@ -25,12 +32,13 @@ const CODE_ID = /^[0-9A-HJKMNP-TV-Z]{26}$/;
  * deleted.
  */
 export async function getMe(env: Env, creator: Creator): Promise<Response> {
-  return json(await entitlement(env, creator.oid));
+  return json(await accountView(env, creator.oid));
 }
 
 /**
  * DELETE /api/me[?release=1] — erase the account: every link (its code
- * retired, never reissued) and the account row, in one transaction. Every
+ * retired, never reissued), its personal domain and the account row, in one
+ * transaction. Every
  * OneDrive permission Milkbox made for its links joins the list of releases
  * → `{ release }`, its first page, for the client to remove and confirm as
  * after a revoke (see DELETE /api/links/:code). They stay listed until it
@@ -44,6 +52,7 @@ export async function deleteMe(request: Request, env: Env, creator: Creator): Pr
   const release = removesReleases(request);
   const results = await env.DB.batch([
     ...eraseLinksStatements(env, creator.oid, Date.now(), release),
+    env.DB.prepare(`DELETE FROM domains WHERE owner = ?1 AND ${ERASE_ALLOWED}`).bind(creator.oid, release ? 1 : 0),
     env.DB.prepare(`DELETE FROM accounts WHERE oid = ?1 AND ${ERASE_ALLOWED}`).bind(creator.oid, release ? 1 : 0),
   ]);
   const blocked = (results[ERASE_BLOCKED]?.results[0] as { blocked?: number } | undefined)?.blocked;
@@ -94,7 +103,7 @@ export async function redeem(request: Request, env: Env, creator: Creator): Prom
   // its data was erased).
   if (row.redeemed_by === creator.oid) {
     await touchAccount(env, creator);
-    return json(await entitlement(env, creator.oid));
+    return json(await accountView(env, creator.oid));
   }
   if (row.redeemed_by !== null) throw new HttpError(409, 'code-used');
   if (row.expires_at !== null && row.expires_at <= now) throw new HttpError(410, 'code-expired');
@@ -118,7 +127,7 @@ export async function redeem(request: Request, env: Env, creator: Creator): Prom
   }
   if (changes !== 1) throw new HttpError(409, 'code-used');
   await touchAccount(env, creator);
-  return json(await entitlement(env, creator.oid));
+  return json(await accountView(env, creator.oid));
 }
 
 // ─── admin ───

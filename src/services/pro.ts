@@ -63,7 +63,7 @@ export async function getProRecord(): Promise<ProRecord | null> {
     };
   } catch {
     // A record from an older client, or damaged: treat Pro as on, unknown.
-    return { status: { pro: false, source: null, admin: false, code: null, proEndedAt: null }, checkedAt: 0 };
+    return { status: { pro: false, source: null, admin: false, code: null, proEndedAt: null, domain: null }, checkedAt: 0 };
   }
 }
 

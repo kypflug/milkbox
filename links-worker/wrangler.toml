@@ -12,6 +12,10 @@ preview_urls = false
 account_id = "d21847b290ef4e6c41919466ffe2455c"
 
 # A Workers Custom Domain: Cloudflare creates the DNS record and certificate.
+# Personal domains reach the Worker by routes added in the dashboard. Never
+# add a plain route here: this file is public, and a deploy sends the plain
+# routes it lists as all the Worker has, which could detach those
+# (docs/CUSTOM_DOMAINS_SPEC.md).
 [[routes]]
 pattern = "mb.direct"
 custom_domain = true
