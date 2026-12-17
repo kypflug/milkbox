@@ -315,7 +315,7 @@ function adminDomainHtml(host: string | null): string {
     return `
       <div class="settings-code-row">
         <div class="settings-code-main"><span class="settings-code-label settings-mono">${escapeHtml(host)}</span></div>
-        <button class="settings-button settings-button-danger settings-button-small" type="button" data-domain-disconnect>Disconnect</button>
+        <button class="settings-button settings-button-danger settings-button-small" type="button" data-domain-disconnect="${escapeAttr(host)}">Disconnect</button>
       </div>`;
   }
   return `
@@ -731,9 +731,10 @@ export function mountProSettings(panel: HTMLElement): ProSettingsApi {
       return;
     }
 
-    if (button.dataset.domainDisconnect !== undefined) {
-      const host = domain;
-      if (!host || !confirm(`Disconnect ${host}? Links stop opening there. The same links keep working at mb.direct.`)) return;
+    // The one this row shows: the account's may have changed since it was drawn.
+    const host = button.dataset.domainDisconnect;
+    if (host) {
+      if (!confirm(`Disconnect ${host}? Links stop opening there. The same links keep working at mb.direct.`)) return;
       void run(button, async () => {
         await disconnectDomain(host);
         showToast('Domain disconnected');
