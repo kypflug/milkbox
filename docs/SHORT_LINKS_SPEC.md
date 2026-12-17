@@ -136,8 +136,10 @@ Milkbox users. They sign in to a **second, minimal app registration**,
   in" and "View your email address".
 - Flow: `GET /<code>` (private, no session) → "This link is private. Sign in
   to open it." → `GET /auth/start?next=/<code>` sets a short-lived signed
-  cookie holding `state` + `nonce` and redirects to the consumers authorize
-  endpoint with `response_type=id_token&response_mode=form_post` →
+  cookie holding `state` + `nonce` (`mb_a`: ten minutes, `Path=/auth/callback;
+  SameSite=None`, since Microsoft's page posts it from another site) and
+  redirects to the consumers authorize endpoint with
+  `response_type=id_token&response_mode=form_post` →
   Microsoft POSTs the ID token to `/auth/callback` → the Worker validates it
   (signature, `iss`, `aud` = Links app, `exp`, `nonce`, `state`) and sets a
   session cookie → `303` back to `/<code>`.
@@ -147,8 +149,10 @@ Milkbox users. They sign in to a **second, minimal app registration**,
   `name@live.com`), hence the lower-casing. An account without one (a
   phone-number-only Microsoft account) can't match a named email and gets
   the 403 page. The ID token's `oid` is the same as in Milkbox's own tokens
-  (an MSA's `oid` doesn't vary by app) while `sub` differs; nothing uses
-  either today.
+  (an MSA's `oid` doesn't vary by app) while `sub` differs. The `oid` lets
+  the owner in: a session whose `oid` is the link's owner opens it whatever
+  the list says, so owners never name themselves (the sheet refuses their
+  own address, and OneDrive won't invite it). `sub` isn't used.
 - A first-time visitor sees Microsoft's consent screen for "Milkbox Links"
   once. The gate page says so: "Microsoft will ask once whether Milkbox
   Links may see your email address."
@@ -158,8 +162,11 @@ Milkbox users. They sign in to a **second, minimal app registration**,
   retry worked. `/auth/callback` answers any `error` with "Microsoft
   couldn't finish signing you in" and Try again, which restarts
   `/auth/start` with the same `next`.
-- Session cookie `mb_s`: HMAC-signed `{email, exp}`, 12 hours, `HttpOnly;
-  Secure; SameSite=Lax; Path=/`, scoped to the short domain only.
+- Session cookie `mb_s`: HMAC-signed `{email, oid, exp}`, 12 hours,
+  `HttpOnly; Secure; SameSite=Lax; Path=/`, scoped to the short domain only.
+  Both cookies are signed with `SESSION_KEY`, each under its own purpose, so
+  neither passes for the other. `next` is only ever `/<code>`. Nothing about
+  a visitor is stored, and opens are counted only once they're let in.
 - Signed in but not on the list → `403` page: "Signed in as a@b.com. This
   link wasn't shared with that account." plus "Use another account"
   (`prompt=select_account`). The page reveals nothing about the link.
@@ -288,8 +295,8 @@ Details:
   `sendInvitation: false`. The Worker stores the returned link and one
   permission id per email. What S3 found:
   - The call answers `200` with one permission per person. Its id is the
-    base64 of `i:0#.f|membership|<email>`, and `grantedToV2.user.id` is
-    the person's Graph id. OneDrive refuses `requireSignIn` and
+    base64, unpadded, of `i:0#.f|membership|<email>`, and
+    `grantedToV2.user.id` is the person's Graph id. OneDrive refuses `requireSignIn` and
     `sendInvitation` both false, but takes this combination, and sends no
     email.
   - The returned `link.webUrl` is the file's ordinary `1drv.ms` address,
@@ -304,6 +311,46 @@ Details:
     this way stays on the sheet, marked "No Microsoft account for this
     address", so the owner can fix or remove it. Text and URL private
     links have no OneDrive half, so they accept any address.
+  - Built: the client invites one address at a time, so each permission is
+    on the device's list as soon as it comes back, and it knows which
+    address failed. Every address is tried, so the sheet marks all the
+    failing ones at once; anything made before the failure is reported, as
+    for any failed create. OneDrive answers `200` whether or not the invite
+    is new, so the client lists the file's permissions first, and one
+    already there counts as found (`created: false`), like a `200` from
+    `createLink`. A list that isn't whole, or has an entry without an id,
+    stops the create or change before anyone is invited: an invite missing
+    from it would pass for one Milkbox made. An answer with any role but
+    `read` is refused. Each permission is recorded before the rest of
+    OneDrive's answer is looked at, so nothing in it can leave an unrecorded
+    invite behind.
+  - **An address whose invite couldn't be removed is refused** before anyone
+    is invited, and the sheet says why. The base64 of a few addresses has a
+    `/` (`zoë@example.com`, `ab?@example.com`), and Graph can't find a
+    permission by such an id: it takes the `/`, encoded as `%2F` or not, for
+    a path step. Permission ids with a `/` are refused everywhere. (OneDrive
+    may use the URL-safe alphabet, with `_` for `/`, and then the rule isn't
+    needed; that takes an account at such an address to find out.)
+  - The link goes to the address the invite came with. Graph promises one
+    only for sharing links, so without it the link goes to the file's own
+    `webUrl`, which is on `onedrive.live.com` (not yet opened by an invited
+    person).
+  - **It limits the link, not the file.** Sharing the file already has (set
+    up in OneDrive, through another link, or with a chat's members) is never
+    touched, and a revoke or a change removes only permissions Milkbox made
+    that no other live link uses. The sheet and the README say both, and
+    never promise that only the named people can reach the file.
+  - **Only where the file is in the owner's OneDrive:** the private feed, or
+    a chat they host. Graph shows a guest only the permissions that apply to
+    them, so a guest's app could take the host's own invite for one it made
+    and remove it with the link. (S5 saw a guest list every sharing link on
+    a file, but didn't try invites.) The sheet offers guests public links
+    to their chat files and says why.
+  - Deleting an invite that isn't there any more answers `400` or `403`, not
+    `404`.
+    The client then lists the file's permissions, if the file is in the
+    owner's OneDrive, and one that isn't listed counts as gone. If the list
+    can't be trusted, the permission stays listed, to try again.
 - **Why invite and not an anonymous link behind our gate:** the visitor ends
   up holding the OneDrive URL. With an anonymous link they could forward it
   and bypass the named list; with an invite, OneDrive refuses anyone else.
@@ -398,7 +445,8 @@ CREATE TABLE links (
   last_opened_at  INTEGER,
   frozen_at       INTEGER,          -- pro ended
   disabled_at     INTEGER,          -- admin takedown
-  disabled_reason TEXT
+  disabled_reason TEXT,
+  write_id        TEXT              -- from migration 0004: the create or change that last wrote it
 );
 CREATE INDEX links_by_owner ON links(owner, created_at);
 CREATE INDEX links_by_drop  ON links(owner, drop_id);
@@ -440,6 +488,12 @@ CREATE TABLE link_attempts (
 );
 ```
 
+A create or a change of access is one transaction: the write to `links`, then
+its permissions, releases and attempt. Those later statements check that the
+link carries this write's own random `write_id`, so a write that was refused
+changes nothing. A timestamp can't tell them apart: two changes can land in
+the same millisecond.
+
 A new code is inserted only if it's in neither `links` nor `retired_codes`
 (a custom name past its 30 days is removed from `retired_codes` first).
 Random codes retry on collision. More than one link per drop is allowed, for
@@ -456,12 +510,12 @@ Milkbox API: JSON, CORS allowing only `https://milkbox.stuntcamp.app` and
 | `POST /api/redeem` `{ code }` | Bind the code to the caller → the same body as `/api/me`. Errors: `invalid-code` (400 malformed, 404 unknown or revoked), `code-used` (409), `code-expired` (410), `already-pro` (409, code not spent), `rate-limited` (429). |
 | `GET /api/links[?before=<cursor>]` | The caller's links, newest first, 500 a page → `{ links, next }`; the cursor is `<createdAt>.<code>`. Every field except `od_*`, with the text cut to a 200-character `excerpt` (the client has the drop). The first page also has `pendingReleases`, how many permissions are on the list of releases. Pro or not, so a frozen link can still be seen and revoked. |
 | `GET /api/names/:name` | `{ available, reason? }` for a custom name: taken, reserved, held, or malformed. Pro only, 60 a minute per account. |
-| `POST /api/links` | Create. Body: `kind, visibility, dropId, scopeId, name?, url \| text \| file{ name, size, mime, driveId?, itemId, viewUrl, embedUrl?, permissions: [{ permissionId, kind, created }] }, attemptId (file), allowedEmails?, expiresAt?`, with a file's caption as `text` → `201` with the link as `GET /api/links` describes it. The client builds the address from the code and its own idea of the service's origin, so local development links point at `wrangler dev`. Pro only. A taken `name` is a `409` (`name-taken`, or `name-held` within someone else's 30 days). Kinds and visibilities a phase hasn't reached are `400 unsupported`. |
-| `PATCH /api/links/:code` | Update text/url/caption, visibility, emails, expiry. Owner + pro, not frozen. |
+| `POST /api/links` | Create. Body: `kind, visibility, dropId, scopeId, name?, url \| text \| file{ name, size, mime, driveId?, itemId, viewUrl, embedUrl?, permissions: [{ permissionId, kind, created }] }, attemptId (file), allowedEmails?, expiresAt?`, with a file's caption as `text` → `201` with the link as `GET /api/links` describes it. The client builds the address from the code and its own idea of the service's origin, so local development links point at `wrangler dev`. Pro only. A taken `name` is a `409` (`name-taken`, or `name-held` within someone else's 30 days). Private: `allowedEmails` is 1–25 addresses, lower-cased, no repeats (`400 bad-emails`); a private file link's permissions are one `invite` per address, `{ permissionId, kind: 'invite', email, created }`, with no embed URL. |
+| `PATCH /api/links/:code?created=<createdAt>` | Change who can open it: `{ visibility, allowedEmails?, updatedAt, attemptId? , file? }` → `{ link, release }`. `updatedAt` is the link as the client last saw it; a different one is `409 link-changed` (another device changed it) and nothing changes. A file link sends `file` as for a create (every permission it's to use from now on) and an `attemptId`; its old permissions that no live link uses join the list of releases in the same transaction, and `release` is that list. Owner + Pro, not frozen (`403 link-frozen`) or disabled (`409 link-disabled`); counts toward the daily creates. Editing text, URL, caption and expiry comes in phase 5. |
 | `DELETE /api/links/:code[?created=<createdAt>]&release=1` | Delete. Owner, always allowed. Returns `{ release: [{ scopeId, driveId, itemId, permissionId }] }`: the account's list of releases, with this link's permissions on it unless another live link of the owner uses them or they were adopted, for the client to delete. A retry gets the list again. Without `release=1` (a client from before phase 3, which would drop the list), a file link answers `409 update-app` and stays. `created` pins the link: an owner can revoke a custom name and make it again, and a revoke aimed at the old link leaves the new one alone (the old one counts as already revoked). |
 | `GET /api/releases` | `{ release }`: the account's list of releases, oldest first, 100 at a time (every answer that carries the list does the same); the client confirms a page and asks again. |
 | `POST /api/releases/done` `{ release: [{ itemId, permissionId }] }` | The client deleted these from OneDrive (or found them gone): off the list. One a new link has taken back meanwhile stays. |
-| `POST /api/releases` `{ attemptId, scopeId, driveId?, itemId, permissionIds }` | The client made these (0–2) for a create that failed or went unanswered. In one transaction the create's attempt is cancelled (if it lands later, it's refused with `409 attempt-cancelled`), the permissions are marked Milkbox's (never adopted), and those no live link lists join the list → `{ release }`. Not Pro-only, but each report counts toward the daily 200 creates, and an account with 1,000 releases waiting gets `429 too-many-releases`. |
+| `POST /api/releases` `{ attemptId, scopeId, driveId?, itemId, permissionIds }` | The client made these (0–25) for a create or a change of access that failed or went unanswered. In one transaction the create's attempt is cancelled (if it lands later, it's refused with `409 attempt-cancelled`), the permissions are marked Milkbox's (never adopted), and those no live link lists join the list → `{ release }`. Not Pro-only, but each report counts toward the daily 200 creates, and an account with 1,000 releases waiting gets `429 too-many-releases`. |
 | `DELETE /api/me?release=1` | Erase the caller: every link (retired, not reissued) and the account row. A redeemed code stays bound, so erasing data doesn't end pro. Every permission Milkbox made for the account's links is released, not forgotten, so an erase whose answer is lost loses nothing; adopted ones are forgotten. Returns `{ release }`, for the client to delete and confirm as after a revoke. The cron deletes an erased account's rows 30 days on. Without `release=1`, an account with any permission Milkbox made gets `409 update-app` and nothing is erased; the check is in the erase's transaction. |
 | `POST /api/admin/codes` | Mint `{ label?, expiresAt? }` → `{ id, code, label, expiresAt }` (plaintext only here). `expiresAt` defaults to 30 days, `null` means never, at most a year. |
 | `GET /api/admin/codes[?before=<id>]` | Newest first, 100 a page, with status and redeemer name → `{ codes, next }`; `next` is the cursor for the page after, or null. Settings › Admin shows "Show older codes" while there's one. |
@@ -504,8 +558,12 @@ capped at 200 per account per day.
     /items/{id}/permissions/{pid}` for each permission in the response's
     `release` list, and no others (see "Shared permissions"), then `POST
     /api/releases/done` for those that went.
-  - **Change named people:** invite added emails, delete removed emails'
-    permissions, `PATCH` the list.
+  - **Change access** (public or private, and who): a URL or text link is
+    one `PATCH`. A file link makes every permission the new access needs,
+    under a new attempt (the same ids come back for ones it keeps), and
+    sends them with the `PATCH`. In the same transaction the old ones no
+    live link uses join the list of releases, which the client deletes and
+    confirms as after a revoke.
   - A mirror of `GET /api/links` in IndexedDB settings (`milkbox:links`,
     wiped with the rest on sign-out) lets cards show their badge offline. It
     refreshes whenever the Pro record does: launch, focus and opening
@@ -560,7 +618,8 @@ file (`201`), that they work for strangers, and that the guest can delete
 them again (`204`, effective at once). The guest can also see every
 sharing permission on that file, as OneDrive already allows. So guests get
 the Link action on their own chat file drops, with the leave and removal
-rules under Lifecycle.
+rules under Lifecycle. Those links are public only (phase 4): naming people
+on a file needs the file to be in your own OneDrive.
 
 ## Lifecycle
 
@@ -656,6 +715,12 @@ links (and that the file stays in OneDrive); `README.md:28–31`, the runbook
 link asks for `Files.ReadWrite` too; the consent interstitial has its file
 variant; and the About line says what a file link keeps.
 
+**Done in phase 4:** `README.md:15–18`, the Pro bullets and the About line
+say that a private link's named addresses are stored, and that a file gets
+an invite for each person; the review rules allow `invite` beside
+`createLink` and add a visitor sign-in rule; the consent interstitial's file
+variant covers invites.
+
 ## Public repository
 
 The Worker's source, config and migrations will be public. That's fine as long
@@ -730,7 +795,8 @@ as nothing depends on being secret except the secrets themselves.
 - **Ordering:** the client ships later, through the stuntcamp pin. Worker
   changes must stay backward compatible with the pinned client: deploy the
   Worker first, then move the pin.
-- **Config:** vars `CLIENT_ID`, `VISITOR_CLIENT_ID`, `ALLOWED_ORIGINS`;
+- **Config:** vars `CLIENT_ID`, `VISITOR_CLIENT_ID`, `SITE_ORIGIN` (where
+  visitors come back to after signing in), `ALLOWED_ORIGINS`;
   secrets `SESSION_KEY`, `CODE_PEPPER`, `ADMIN_OIDS`, `PRO_OIDS`.
 - **Azure** (done 2026-12-14, for the spikes): the Milkbox registration
   exposes `api://<CLIENT_ID>` with the `links` scope, and "Milkbox Links"
@@ -834,7 +900,29 @@ Tokens were decoded in the page, and only their claims were recorded.
        permission they can't delete stays on the list, and is retried,
        until the host deletes the chat or the permission.
 4. **Private links.** Visitor sign-in, allowed-email gate, OneDrive invites,
-   Change access.
+   Change access. Built:
+   - The link sheet asks "Who can open it": "Anyone with the link" or "Only
+     people I name", with the addresses as chips (at most 25). It refuses
+     the owner's own address ("you can always open your own links") and
+     marks addresses OneDrive won't invite. Each link has Access, which
+     changes the same choice later; Settings › Pro shows "Private · N
+     people".
+   - Visitors sign in as "Visitors" describes, on the short domain
+     (`SITE_ORIGIN` says where Microsoft sends them back: `npm run dev`
+     uses `http://localhost:8787`, the app registration's other redirect).
+     The gate, the 403 page and the sign-in error page say nothing about
+     the link. A disabled or expired link answers as before, without the
+     gate.
+   - Private pages carry no description in their tags, so they unfurl as
+     "Private link · Milkbox". A private file page has no preview, and says
+     OneDrive will ask the visitor to sign in with the same account.
+   - Tested locally: the gate, the 403 page, the owner's way in, sign-out
+     and every `/auth/callback` failure, with session cookies made from the
+     local key; a real Microsoft sign-in end to end; private URL and text
+     links created and changed from the sheet, including two devices
+     changing one link at once; a private file link naming an address with
+     no Microsoft account. A successful invite, and the file page it leads
+     to, still need a second account (Verification 6, 7).
 5. **Lifecycle.** Edit and delete propagation through `link-outbox`,
    expiry and cron, freeze on pro end, takedown, chat leave and delete.
 6. **Docs and copy.** Every other row of "Claims this changes" (README,
@@ -898,6 +986,11 @@ Two personal accounts A (pro) and B, plus a logged-out browser:
 24. B, a guest in A's chat, links B's own file drop: it opens logged out.
     B leaves the chat: the link answers `410` and its OneDrive URL fails.
     Again with A removing B instead of B leaving.
+25. A makes a public photo link private, naming B: the "anyone" link is
+    gone from OneDrive's Manage access and B's invite is there; the old
+    OneDrive URL fails logged out. Removing B removes the invite. Two of
+    A's devices changing one link's access at once: the second is told it
+    changed and shown the first's change.
 
 ## Risks
 

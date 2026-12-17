@@ -18,8 +18,9 @@ built as an installable PWA. Live at [milkbox.stuntcamp.app](https://milkbox.stu
   server for your feed or your chats — the app is static files, and your
   drops go only between your browser and OneDrive. The one exception is
   Milkbox Pro's short links, below: what a link points to, a text drop's
-  text, and a file's name, size and caption are stored by Milkbox's link
-  service at `mb.direct`. Nothing reaches it unless you turn Pro on.
+  text, a file's name, size and caption, and the addresses of anyone a link
+  names are stored by Milkbox's link service at `mb.direct`. Nothing reaches
+  it unless you turn Pro on.
 - **Each drop is a tiny JSON** (`drops/<ulid>.json`) tracked by the Graph
   delta API; file payloads live beside them (`files/<ulid>/…`), uploaded
   resumably in 10 MiB chunks when large. Device profiles live separately in
@@ -53,25 +54,35 @@ built as an installable PWA. Live at [milkbox.stuntcamp.app](https://milkbox.stu
   it on asks Microsoft, once, for a token that works only with that service
   and can't read your OneDrive.
 - **Pro makes short links** for your link, text, file and photo drops:
-  `mb.direct/k7q2xm4p`, or a name you choose. Anyone with one can open it: a
-  link drop's goes straight to its address, a text drop's shows the text on
-  a page at `mb.direct`, and a file's shows its name, size and caption (and
-  a photo's preview) with an "Open in OneDrive" button. For a file, Milkbox
-  puts OneDrive's own "anyone with the link" sharing link on it from your
-  browser; the file stays in your OneDrive. For all this, `mb.direct` keeps
-  your Microsoft account id and display name and, for each link, the
-  address, text or file details it shows, the OneDrive link it opens (with
-  the OneDrive ids of the file and its sharing link, kept after a revoke
-  until your browser has removed that sharing link), and how often it was
-  opened. It keeps nothing about who opens a link, and it
-  never receives your files or a OneDrive token. A link holds a copy of its
-  drop as it was when you made it, so editing or deleting the drop doesn't
-  change it (though a deleted file can't be opened): revoke it from the drop
-  or in Settings › Pro, which removes a file's OneDrive sharing link too, and
-  can also delete every link and the rest of what `mb.direct` keeps. The id
-  stays only on the code you redeemed, because that is what makes you Pro,
-  and, for at most 30 days, on any file link's OneDrive ids whose sharing
-  link your browser hasn't removed yet.
+  `mb.direct/k7q2xm4p`, or a name you choose. A link drop's goes straight to
+  its address, a text drop's shows the text on a page at `mb.direct`, and a
+  file's shows its name, size and caption (and, when it's public, a photo's
+  preview) with an "Open in OneDrive" button.
+- **A short link is public or private.** Public: anyone with the link can
+  open it. Private: only the people you name can, by email address, once
+  they sign in with a Microsoft account for that address (and you, always).
+  You can change that later. For a file, your browser adds OneDrive's own
+  sharing to match: an "anyone with the link" sharing link, or an invite for
+  each person you name (OneDrive doesn't email them). Private means the
+  link, not the file: sharing the file already has in OneDrive, or through
+  another of your links, stays as it is. The file stays in your OneDrive.
+  In a shared chat, only the host can name people on a file, since that's
+  whose OneDrive it's in.
+- **What `mb.direct` keeps** for all this: your Microsoft account id and
+  display name and, for each link, the address, text or file details it
+  shows, the addresses of the people it names, the OneDrive address it opens
+  (with the OneDrive ids of the file and its sharing, kept after a revoke
+  until your browser has removed that sharing), and how often it was opened.
+  It keeps nothing about who opens a link (a visitor's sign-in stays in a
+  cookie in their browser), and it never receives your files or a OneDrive
+  token. A link holds a copy of its drop as it was when you made it, so
+  editing or deleting the drop doesn't change it (though a deleted file
+  can't be opened): revoke it from the drop or in Settings › Pro. That also
+  removes the OneDrive sharing Milkbox added to a file, unless another of
+  your links uses it. Settings › Pro can also delete every link and the rest
+  of what `mb.direct` keeps. The id stays only on the code you redeemed,
+  because that is what makes you Pro, and, for at most 30 days, on any file
+  link's OneDrive ids whose sharing your browser hasn't removed yet.
 
 ## Development
 

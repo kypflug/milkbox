@@ -1,9 +1,15 @@
 /**
- * Creator tokens: the Milkbox client's `links`-tier access tokens, issued by
- * the personal-accounts (consumers) tenant for Milkbox's own API. Spike S1
- * (docs/SHORT_LINKS_SPEC.md) confirmed their shape: v2.0, RS256, a `kid` in
- * the consumers JWKS, no `nonce` header, `aud` = the bare client id, `scp`
- * "links", and `oid` = 00000000-0000-0000-<Graph id>.
+ * Microsoft tokens from the personal-accounts (consumers) tenant, checked
+ * against its published keys:
+ *
+ * - Creator tokens: the Milkbox client's `links`-tier access tokens, for
+ *   Milkbox's own API. Spike S1 (docs/SHORT_LINKS_SPEC.md) confirmed their
+ *   shape: v2.0, RS256, a `kid` in the consumers JWKS, no `nonce` header,
+ *   `aud` = the bare client id, `scp` "links", and `oid` =
+ *   00000000-0000-0000-<Graph id>.
+ * - Visitor ID tokens: from signing in to "Milkbox Links" to open a private
+ *   link (S4): `aud` = that app, the `nonce` this Worker sent, and `email`.
+ *   Their `oid` is the same as in Milkbox's own tokens for the account.
  */
 
 import { HttpError } from './http';
@@ -119,8 +125,14 @@ function b64urlJson(part: string): Record<string, unknown> {
 
 const unauthorized = () => new HttpError(401, 'unauthorized');
 
-/** Validate a `links`-tier access token; throws HttpError(401) if it isn't one. */
-export async function verifyCreatorToken(token: string, env: Env): Promise<Creator> {
+const OID = /^[0-9a-f]{8}-([0-9a-f]{4}-){3}[0-9a-f]{12}$/i;
+
+/**
+ * A token's claims, once its signature checks out against a consumers key
+ * and it's a v2.0 token from the consumers tenant, current and for
+ * `audience`. Throws HttpError(401) otherwise.
+ */
+async function verifiedClaims(token: string, audience: string): Promise<Record<string, unknown>> {
   const parts = token.split('.');
   if (parts.length !== 3 || parts.some(p => !/^[A-Za-z0-9_-]+$/.test(p))) throw unauthorized();
   const [h, p, s] = parts as [string, string, string];
@@ -147,18 +159,48 @@ export async function verifyCreatorToken(token: string, env: Env): Promise<Creat
 
   const now = Math.floor(Date.now() / 1000);
   if (claims.iss !== ISSUER || claims.tid !== CONSUMERS_TID || claims.ver !== '2.0') throw unauthorized();
-  // `aud` alone isn't enough: a Milkbox ID token has the same audience. Only
-  // an access token for the links scope, requested by Milkbox itself, counts.
-  if (claims.aud !== env.CLIENT_ID || claims.azp !== env.CLIENT_ID) throw unauthorized();
-  if (typeof claims.scp !== 'string' || !claims.scp.split(' ').includes('links')) throw unauthorized();
+  if (claims.aud !== audience) throw unauthorized();
   if (typeof claims.exp !== 'number' || claims.exp < now - SKEW_S) throw unauthorized();
   if (typeof claims.nbf === 'number' && claims.nbf > now + SKEW_S) throw unauthorized();
-  if (typeof claims.oid !== 'string' || !/^[0-9a-f]{8}-([0-9a-f]{4}-){3}[0-9a-f]{12}$/i.test(claims.oid)) {
-    throw unauthorized();
-  }
+  if (typeof claims.oid !== 'string' || !OID.test(claims.oid)) throw unauthorized();
+  return claims;
+}
 
+/** Validate a `links`-tier access token; throws HttpError(401) if it isn't one. */
+export async function verifyCreatorToken(token: string, env: Env): Promise<Creator> {
+  const claims = await verifiedClaims(token, env.CLIENT_ID);
+  // `aud` alone isn't enough: a Milkbox ID token has the same audience. Only
+  // an access token for the links scope, requested by Milkbox itself, counts.
+  if (claims.azp !== env.CLIENT_ID) throw unauthorized();
+  if (typeof claims.scp !== 'string' || !claims.scp.split(' ').includes('links')) throw unauthorized();
   const name = typeof claims.name === 'string' ? claims.name.trim().slice(0, 100) || null : null;
-  return { oid: claims.oid.toLowerCase(), name };
+  return { oid: (claims.oid as string).toLowerCase(), name };
+}
+
+export interface Visitor {
+  /** The address the account signs in with, lower-cased; null for an account with none (a phone number). */
+  email: string | null;
+  /** The account, as in Milkbox's own tokens: a link's owner can always open it. */
+  oid: string;
+}
+
+/** An address as private links name them; anything else counts as none. */
+export const EMAIL = /^[^\s@<>()[\]\\,;:"]{1,64}@[a-z0-9](?:[a-z0-9-]*[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]*[a-z0-9])?)+$/;
+export const MAX_EMAIL = 254;
+
+/**
+ * Validate the ID token Microsoft posts back after a visitor signs in to
+ * "Milkbox Links": for that app, carrying the nonce this Worker sent. An ID
+ * token has no `scp`; a creator access token for Milkbox has a different
+ * audience, so neither passes for the other.
+ */
+export async function verifyVisitorToken(token: string, env: Env, nonce: string): Promise<Visitor> {
+  const claims = await verifiedClaims(token, env.VISITOR_CLIENT_ID);
+  if (typeof claims.nonce !== 'string' || claims.nonce !== nonce || claims.scp !== undefined) throw unauthorized();
+  // MSA keeps the case the address was typed in at sign-up (S4).
+  const raw = typeof claims.email === 'string' ? claims.email.trim().toLowerCase() : '';
+  const email = raw.length <= MAX_EMAIL && EMAIL.test(raw) ? raw : null;
+  return { email, oid: (claims.oid as string).toLowerCase() };
 }
 
 /** The bearer token on a request, or a 401. */

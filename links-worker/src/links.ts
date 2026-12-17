@@ -1,11 +1,18 @@
 /**
- * Short links: public URL, text and file links (phases 2 and 3). Create,
- * list, revoke, custom-name checks, and erasing an account's links. Every
- * route here has already passed CORS and creator-token validation.
+ * Short links: URL, text and file links, public or private (phases 2–4).
+ * Create, list, change who can open, revoke, custom-name checks, and erasing
+ * an account's links. Every route here has already passed CORS and
+ * creator-token validation.
  *
- * A file link points at OneDrive sharing links the owner's client made on
- * the file (a view link, and for images an embed link for the preview).
- * OneDrive keeps one of each per file, so links to the same file share them.
+ * A private link names the people who may open it, by address (at most 25);
+ * resolve.ts asks visitors to sign in and checks. A private file link also
+ * has OneDrive check: each person gets an invite on the file itself.
+ *
+ * A file link points at OneDrive permissions the owner's client made on the
+ * file: a public one at a view link (and for images an embed link, for the
+ * preview), a private one at an invite per person. OneDrive keeps one view
+ * and one embed link per file, and one invite per person and file, so links
+ * to the same file share them.
  * `od_permissions` has a row for each (migration 0003): when no live link
  * uses one any more it's released, and it stays on the account's list of
  * releases until the owner's app has removed it from OneDrive and says so.
@@ -17,7 +24,7 @@
  */
 
 import { HttpError, json, noContent, readJsonObject } from './http';
-import type { Creator } from './jwt';
+import { EMAIL, MAX_EMAIL, type Creator } from './jwt';
 import { nameProblem, newRandomCode } from './names';
 import { entitlement, touchAccount } from './pro';
 
@@ -29,8 +36,12 @@ const CREATES_PER_WINDOW = 200;
 /** As validate-drop.ts. */
 const MAX_URL = 2_048;
 const MAX_TEXT = 65_536;
+/** People a private link may name. */
+const MAX_EMAILS = 25;
+/** The rest of a create, or a change of access: up to 25 addresses and their invites. */
+const ACCESS_BODY_MAX = 32_768;
 /** A text drop at the limit, JSON-escaped at its worst (\u0000 is 6 bytes), plus the rest. */
-const CREATE_BODY_MAX = MAX_TEXT * 6 + 8_192;
+const CREATE_BODY_MAX = MAX_TEXT * 6 + ACCESS_BODY_MAX;
 const LINKS_PAGE = 500;
 const EXCERPT_CHARS = 200;
 
@@ -48,8 +59,8 @@ const DROP_ID = /^[0-7][0-9A-HJKMNP-TV-Z]{25}$/;
 const ITEM_ID = /^(?!\.{1,2}$)[A-Za-z0-9!._-]{1,200}$/;
 /** A drive id: hex for a personal drive. */
 const DRIVE_ID = /^(?!\.{1,2}$)[A-Za-z0-9!._-]{1,200}$/;
-/** View and embed permission ids are GUIDs. */
-const PERMISSION_ID = /^(?!\.{1,2}$)[A-Za-z0-9._=+-]{1,200}$/;
+/** View and embed permission ids are GUIDs; an invite's is the base64 of the person's sign-in name, so longer. */
+const PERMISSION_ID = /^(?!\.{1,2}$)[A-Za-z0-9._=+-]{1,400}$/;
 /** A file link create's id, from the client (a UUID), so a report can cancel it. */
 const ATTEMPT_ID = /^[A-Za-z0-9-]{8,64}$/;
 /** The account's releases come a page at a time, oldest first: the client confirms a page and asks again. */
@@ -69,6 +80,7 @@ interface LinkRow {
   scope_id: string;
   kind: 'url' | 'text' | 'file';
   visibility: 'public' | 'private';
+  allowed_emails: string | null;
   target_url: string | null;
   excerpt: string | null;
   created_at: number;
@@ -87,7 +99,9 @@ interface LinkRow {
 /** One OneDrive permission a file link uses, as listed in its `od_permissions`. */
 interface LinkPermission {
   permissionId: string;
-  kind: 'view' | 'embed';
+  kind: 'view' | 'embed' | 'invite';
+  /** An invite's person, as the link names them. */
+  email?: string;
 }
 
 /** A OneDrive permission for the client to remove, with where its file is. */
@@ -131,6 +145,33 @@ function usedByLiveLink(except: string | null): string {
       AND json_extract(used.value, '$.permissionId') = od_permissions.permission_id)`;
 }
 
+/** A private link's addresses, from `allowed_emails`. */
+function namedEmails(value: string | null): string[] {
+  if (!value) return [];
+  try {
+    const parsed: unknown = JSON.parse(value);
+    return Array.isArray(parsed) ? parsed.filter((email): email is string => typeof email === 'string') : [];
+  } catch {
+    return [];
+  }
+}
+
+/** The ids in a link's `od_permissions`. */
+function permissionIdsOf(value: string | null): string[] {
+  if (!value) return [];
+  try {
+    const parsed: unknown = JSON.parse(value);
+    if (!Array.isArray(parsed)) return [];
+    return parsed.flatMap(entry =>
+      typeof entry === 'object' && entry !== null && typeof (entry as { permissionId?: unknown }).permissionId === 'string'
+        ? [(entry as { permissionId: string }).permissionId]
+        : [],
+    );
+  } catch {
+    return [];
+  }
+}
+
 /** What the owner sees of a link: everything but OneDrive's ids, with text cut to an excerpt. */
 function linkView(row: LinkRow) {
   return {
@@ -140,6 +181,7 @@ function linkView(row: LinkRow) {
     scopeId: row.scope_id,
     kind: row.kind,
     visibility: row.visibility,
+    allowedEmails: row.visibility === 'private' ? namedEmails(row.allowed_emails) : [],
     url: row.kind === 'url' ? row.target_url : null,
     excerpt: row.excerpt,
     createdAt: row.created_at,
@@ -154,7 +196,7 @@ function linkView(row: LinkRow) {
   };
 }
 
-const VIEW_COLUMNS = `code, custom, drop_id, scope_id, kind, visibility, target_url,
+const VIEW_COLUMNS = `code, custom, drop_id, scope_id, kind, visibility, allowed_emails, target_url,
        substr(text, 1, ${EXCERPT_CHARS}) AS excerpt, created_at, updated_at, expires_at, opens,
        last_opened_at, frozen_at, disabled_at, disabled_reason, file_name, file_size, file_mime`;
 const SELECT_VIEW = `SELECT ${VIEW_COLUMNS} FROM links`;
@@ -218,53 +260,111 @@ function checkOneDriveUrl(value: unknown): string {
   return url.href;
 }
 
-interface FileInput {
+/** Who can open a link: anyone with it, or the people it names. */
+interface Access {
+  visibility: 'public' | 'private';
+  /** Private: lower-cased, no repeats, in the owner's order. Public: none. */
+  emails: string[];
+}
+
+/** `visibility`, and for a private link `allowedEmails` (1–25 addresses). */
+function checkAccess(body: Record<string, unknown>): Access {
+  const raw = body.allowedEmails;
+  if (body.visibility === 'public') {
+    if (raw !== undefined && raw !== null && !(Array.isArray(raw) && raw.length === 0)) throw new HttpError(400, 'bad-emails');
+    return { visibility: 'public', emails: [] };
+  }
+  if (body.visibility !== 'private') throw new HttpError(400, 'bad-visibility');
+  if (!Array.isArray(raw) || raw.length === 0 || raw.length > MAX_EMAILS) throw new HttpError(400, 'bad-emails');
+  const emails = raw.map(value => {
+    const email = typeof value === 'string' ? value.trim().toLowerCase() : '';
+    if (email.length > MAX_EMAIL || !EMAIL.test(email)) throw new HttpError(400, 'bad-emails');
+    return email;
+  });
+  if (new Set(emails).size !== emails.length) throw new HttpError(400, 'bad-emails');
+  return { visibility: 'private', emails };
+}
+
+/** A file's name, size and type, as the link's page shows them. */
+interface FileMeta {
   name: string;
   size: number;
   mime: string;
+}
+
+function checkFileMeta(file: Record<string, unknown>): FileMeta {
+  const { name, size, mime } = file;
+  if (typeof name !== 'string' || name.trim().length === 0 || name.length > MAX_FILE_NAME) throw new HttpError(400, 'bad-file');
+  if (typeof size !== 'number' || !Number.isSafeInteger(size) || size < 0) throw new HttpError(400, 'bad-file');
+  if (typeof mime !== 'string' || mime.length > MAX_MIME || !/^[\w.+-]+\/[\w.+-]+$/.test(mime)) throw new HttpError(400, 'bad-file');
+  return { name, size, mime: mime.toLowerCase() };
+}
+
+/** Where a file link sends visitors, and the OneDrive permissions behind it. */
+interface FileShare {
   /** A chat file's drive (the host's); null for the owner's own drive. */
   driveId: string | null;
   itemId: string;
   viewUrl: string;
   embedUrl: string | null;
   /**
-   * As the client got them: `created` is one Milkbox made (a 201), or one it
-   * had let go of and is using again; otherwise OneDrive already had it (a
-   * 200), made by another link or by the owner.
+   * As the client got them: `created` is one Milkbox made (new on OneDrive),
+   * or one it had let go of and is using again; otherwise OneDrive already
+   * had it, made by another link or by the owner.
    */
   permissions: Array<LinkPermission & { created: boolean }>;
 }
 
 /**
- * `file: { name, size, mime, driveId?, itemId, viewUrl, embedUrl?, permissions }`.
- * One view permission, and an embed one exactly when there's an embed URL
- * (images only: the preview).
+ * `{ driveId?, itemId, viewUrl, embedUrl?, permissions }`. Public: one view
+ * permission, and an embed one exactly when there's an embed URL (images
+ * only: the preview). Private: one invite for each person named, and no
+ * embed URL; `viewUrl` is the file's own address, which OneDrive opens only
+ * for them.
  */
-function checkFile(value: unknown): FileInput {
-  if (typeof value !== 'object' || value === null || Array.isArray(value)) throw new HttpError(400, 'bad-file');
-  const file = value as Record<string, unknown>;
-  const { name, size, mime, itemId } = file;
-  if (typeof name !== 'string' || name.trim().length === 0 || name.length > MAX_FILE_NAME) throw new HttpError(400, 'bad-file');
-  if (typeof size !== 'number' || !Number.isSafeInteger(size) || size < 0) throw new HttpError(400, 'bad-file');
-  if (typeof mime !== 'string' || mime.length > MAX_MIME || !/^[\w.+-]+\/[\w.+-]+$/.test(mime)) throw new HttpError(400, 'bad-file');
+function checkFileShare(file: Record<string, unknown>, access: Access, mime: string): FileShare {
+  const { itemId } = file;
   if (typeof itemId !== 'string' || !ITEM_ID.test(itemId)) throw new HttpError(400, 'bad-file');
   const driveId = file.driveId === undefined || file.driveId === null ? null : file.driveId;
   if (driveId !== null && (typeof driveId !== 'string' || !DRIVE_ID.test(driveId))) throw new HttpError(400, 'bad-file');
   const viewUrl = checkOneDriveUrl(file.viewUrl);
   const embedUrl = file.embedUrl === undefined || file.embedUrl === null ? null : checkOneDriveUrl(file.embedUrl);
-  if (embedUrl && !mime.toLowerCase().startsWith('image/')) throw new HttpError(400, 'bad-file');
-  if (!Array.isArray(file.permissions) || file.permissions.length > 2) throw new HttpError(400, 'bad-file');
-  const permissions = file.permissions.map((entry): FileInput['permissions'][number] => {
+  if (embedUrl && (access.visibility === 'private' || !mime.startsWith('image/'))) throw new HttpError(400, 'bad-file');
+  const most = access.visibility === 'private' ? MAX_EMAILS : 2;
+  if (!Array.isArray(file.permissions) || file.permissions.length === 0 || file.permissions.length > most) {
+    throw new HttpError(400, 'bad-file');
+  }
+  const permissions = file.permissions.map((entry): FileShare['permissions'][number] => {
     if (typeof entry !== 'object' || entry === null) throw new HttpError(400, 'bad-file');
-    const { permissionId, kind, created } = entry as Record<string, unknown>;
+    const { permissionId, kind, created, email } = entry as Record<string, unknown>;
     if (typeof permissionId !== 'string' || !PERMISSION_ID.test(permissionId)) throw new HttpError(400, 'bad-file');
-    if ((kind !== 'view' && kind !== 'embed') || typeof created !== 'boolean') throw new HttpError(400, 'bad-file');
+    if (typeof created !== 'boolean') throw new HttpError(400, 'bad-file');
+    if (kind === 'invite') {
+      if (typeof email !== 'string' || !access.emails.includes(email)) throw new HttpError(400, 'bad-file');
+      return { permissionId, kind, created, email };
+    }
+    if ((kind !== 'view' && kind !== 'embed') || email !== undefined) throw new HttpError(400, 'bad-file');
     return { permissionId, kind, created };
   });
-  const kinds = permissions.map(p => p.kind).sort().join();
-  if (kinds !== (embedUrl ? 'embed,view' : 'view')) throw new HttpError(400, 'bad-file');
+  if (access.visibility === 'public') {
+    const kinds = permissions.map(p => p.kind).sort().join();
+    if (kinds !== (embedUrl ? 'embed,view' : 'view')) throw new HttpError(400, 'bad-file');
+  } else {
+    // One invite per person, every person invited.
+    const invited = new Set(permissions.map(p => (p.kind === 'invite' ? p.email : null)));
+    if (permissions.length !== access.emails.length || access.emails.some(email => !invited.has(email))) {
+      throw new HttpError(400, 'bad-file');
+    }
+  }
   if (new Set(permissions.map(p => p.permissionId)).size !== permissions.length) throw new HttpError(400, 'bad-file');
-  return { name, size, mime: mime.toLowerCase(), driveId, itemId, viewUrl, embedUrl, permissions };
+  return { driveId, itemId, viewUrl, embedUrl, permissions };
+}
+
+/** `od_permissions` as stored: each permission's id and kind, and an invite's person. */
+function storedPermissions(permissions: LinkPermission[]): string {
+  return JSON.stringify(
+    permissions.map(({ permissionId, kind, email }) => (email ? { permissionId, kind, email } : { permissionId, kind })),
+  );
 }
 
 /** Lower-cased and checked, or a 400 that says why. */
@@ -303,10 +403,13 @@ interface NewLink {
   target: string | null;
   /** Text: the body. File: the caption. */
   text: string | null;
-  file: (Omit<FileInput, 'viewUrl'> & { scopeId: string }) | null;
+  access: Access;
+  file: (FileMeta & Omit<FileShare, 'viewUrl'> & { scopeId: string }) | null;
   /** A file link's create (see link_attempts); null for other kinds. */
   attemptId: string | null;
   now: number;
+  /** This write's own id: see written(). */
+  writeId: string;
 }
 
 /**
@@ -319,8 +422,8 @@ interface NewLink {
 function insertLink(env: Env, code: string, custom: boolean, link: NewLink): D1PreparedStatement {
   return env.DB.prepare(
     `INSERT INTO links (code, custom, owner, drop_id, scope_id, kind, visibility, target_url, text, created_at, updated_at,
-                        embed_url, file_name, file_size, file_mime, od_item_id, od_permissions)
-     SELECT ?1, ?2, ?3, ?4, ?5, ?6, 'public', ?7, ?8, ?9, ?9, ?10, ?11, ?12, ?13, ?14, ?15
+                        embed_url, file_name, file_size, file_mime, od_item_id, od_permissions, allowed_emails, write_id)
+     SELECT ?1, ?2, ?3, ?4, ?5, ?6, ?17, ?7, ?8, ?9, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?18, ?19
      WHERE NOT EXISTS (SELECT 1 FROM retired_codes WHERE code = ?1)
        AND NOT EXISTS (SELECT 1 FROM link_attempts WHERE owner = ?3 AND attempt_id = ?16)
      RETURNING ${VIEW_COLUMNS}`,
@@ -339,33 +442,50 @@ function insertLink(env: Env, code: string, custom: boolean, link: NewLink): D1P
     link.file?.size ?? null,
     link.file?.mime ?? null,
     link.file?.itemId ?? null,
-    link.file ? JSON.stringify(link.file.permissions.map(({ permissionId, kind }) => ({ permissionId, kind }))) : null,
+    link.file ? storedPermissions(link.file.permissions) : null,
     link.attemptId,
+    link.access.visibility,
+    link.access.visibility === 'private' ? JSON.stringify(link.access.emails) : null,
+    link.writeId,
   );
 }
 
 /**
- * A new file link's permissions, in the same transaction as its insert and
- * only if that wrote the link. A permission on the account's list of
- * releases is taken back, and one Milkbox made stops being adopted however
- * the links that use it came: so two links made at once to the same file
- * agree, whichever is recorded first. One OneDrive already had that no row
- * knows was made by the owner in OneDrive: adopted.
+ * SQL: whether this create's or change's own write went through: the link
+ * (its code and write id as the given parameters, ?1 the owner) carries its
+ * id. The statements after a write are gated on this, not on its timestamp,
+ * which another write in the same millisecond can share.
  */
-function permissionStatements(env: Env, code: string, link: NewLink): D1PreparedStatement[] {
-  const file = link.file;
-  if (!file) return [];
+function written(code: string, writeId: string): string {
+  return `EXISTS (SELECT 1 FROM links WHERE code = ${code} AND owner = ?1 AND write_id = ${writeId})`;
+}
+
+/**
+ * A file link's permissions, in the same transaction as the write that
+ * gives it them (a create, or a change of access) and only if that wrote.
+ * A permission on the account's list of releases is taken back, and one
+ * Milkbox made stops being adopted however the links that use it came: so
+ * two links made at once to the same file agree, whichever is recorded
+ * first. One OneDrive already had that no row knows was made by the owner
+ * in OneDrive: adopted. The attempt is marked made, so a report for it
+ * later frees nothing a link uses and the write can't happen twice.
+ */
+function permissionStatements(
+  env: Env,
+  link: { code: string; owner: string; writeId: string; now: number; attemptId: string | null },
+  file: { scopeId: string; driveId: string | null; itemId: string; permissions: FileShare['permissions'] },
+): D1PreparedStatement[] {
   const attempt = env.DB.prepare(
     `INSERT INTO link_attempts (owner, attempt_id, state, at)
      SELECT ?1, ?2, 'made', ?3
-     WHERE ?2 IS NOT NULL AND EXISTS (SELECT 1 FROM links WHERE code = ?4 AND owner = ?1 AND created_at = ?3)
+     WHERE ?2 IS NOT NULL AND ${written('?4', '?5')}
      ON CONFLICT (owner, attempt_id) DO NOTHING`,
-  ).bind(link.owner, link.attemptId, link.now, code);
+  ).bind(link.owner, link.attemptId, link.now, link.code, link.writeId);
   const permissions = file.permissions.map(permission =>
     env.DB.prepare(
       `INSERT INTO od_permissions (owner, item_id, permission_id, scope_id, drive_id, adopted, released_at)
        SELECT ?1, ?2, ?3, ?4, ?5, ?6, NULL
-       WHERE EXISTS (SELECT 1 FROM links WHERE code = ?7 AND owner = ?1 AND created_at = ?8)
+       WHERE ${written('?7', '?8')}
        ON CONFLICT (owner, item_id, permission_id) DO UPDATE SET
          adopted = min(od_permissions.adopted, excluded.adopted),
          released_at = NULL,
@@ -378,15 +498,25 @@ function permissionStatements(env: Env, code: string, link: NewLink): D1Prepared
       file.scopeId,
       file.driveId,
       permission.created ? 0 : 1,
-      code,
-      link.now,
+      link.code,
+      link.writeId,
     ),
   );
   return [...permissions, attempt];
 }
 
-/** Whether this create's attempt was cancelled (or used) before it arrived: refused, not retried. */
-async function attemptTaken(env: Env, link: NewLink): Promise<boolean> {
+/** A new link's permission statements, if it's a file link. */
+function newLinkPermissions(env: Env, code: string, link: NewLink): D1PreparedStatement[] {
+  if (!link.file) return [];
+  return permissionStatements(
+    env,
+    { code, owner: link.owner, writeId: link.writeId, now: link.now, attemptId: link.attemptId },
+    link.file,
+  );
+}
+
+/** Whether this create's (or change's) attempt was cancelled, or used, before it arrived: refused, not retried. */
+async function attemptTaken(env: Env, link: { owner: string; attemptId: string | null }): Promise<boolean> {
   if (!link.attemptId) return false;
   const row = await env.DB.prepare('SELECT 1 FROM link_attempts WHERE owner = ?1 AND attempt_id = ?2')
     .bind(link.owner, link.attemptId)
@@ -403,7 +533,7 @@ async function insertRandom(env: Env, link: NewLink): Promise<LinkRow> {
   for (let attempt = 0; attempt < 5; attempt++) {
     const code = newRandomCode();
     try {
-      const [inserted] = await env.DB.batch<LinkRow>([insertLink(env, code, false, link), ...permissionStatements(env, code, link)]);
+      const [inserted] = await env.DB.batch<LinkRow>([insertLink(env, code, false, link), ...newLinkPermissions(env, code, link)]);
       const row = inserted?.results[0];
       if (row) return row;
       if (await attemptTaken(env, link)) throw new HttpError(409, 'attempt-cancelled');
@@ -435,7 +565,7 @@ async function insertNamed(env: Env, name: string, link: NewLink): Promise<LinkR
         ]
       : []),
     insertLink(env, name, true, link),
-    ...permissionStatements(env, name, link),
+    ...newLinkPermissions(env, name, link),
   ];
   const inserted = retired ? 1 : 0;
   let row: LinkRow | undefined;
@@ -453,10 +583,11 @@ async function insertNamed(env: Env, name: string, link: NewLink): Promise<LinkR
 }
 
 /**
- * POST /api/links { kind, visibility, dropId, scopeId, name?, url | text | file, text? }
- * → 201 with the link. URL, text and file links (phases 2 and 3), public
- * only: private links are refused as `unsupported` until phase 4. A file
- * link's `text` is its caption.
+ * POST /api/links { kind, visibility, allowedEmails?, dropId, scopeId, name?,
+ * url | text | file, attemptId?, text? } → 201 with the link. A private
+ * link names 1–25 people by address; a private file link has an invite on
+ * the file for each. A file link's `text` is its caption, and `attemptId`
+ * names the create (see link_attempts).
  */
 export async function createLink(request: Request, env: Env, creator: Creator): Promise<Response> {
   await requirePro(env, creator);
@@ -465,12 +596,17 @@ export async function createLink(request: Request, env: Env, creator: Creator): 
 
   const kind = body.kind;
   if (kind !== 'url' && kind !== 'text' && kind !== 'file') throw new HttpError(400, 'bad-kind');
-  if (body.visibility === 'private') throw new HttpError(400, 'unsupported');
-  if (body.visibility !== 'public') throw new HttpError(400, 'bad-visibility');
+  const access = checkAccess(body);
   if (typeof body.dropId !== 'string' || !DROP_ID.test(body.dropId)) throw new HttpError(400, 'bad-drop');
   if (typeof body.scopeId !== 'string' || !SCOPE_ID.test(body.scopeId)) throw new HttpError(400, 'bad-scope');
 
-  const file = kind === 'file' ? checkFile(body.file) : null;
+  let file: (FileMeta & FileShare) | null = null;
+  if (kind === 'file') {
+    if (typeof body.file !== 'object' || body.file === null || Array.isArray(body.file)) throw new HttpError(400, 'bad-file');
+    const raw = body.file as Record<string, unknown>;
+    const meta = checkFileMeta(raw);
+    file = { ...meta, ...checkFileShare(raw, access, meta.mime) };
+  }
   const link: NewLink = {
     owner: creator.oid,
     dropId: body.dropId,
@@ -478,9 +614,11 @@ export async function createLink(request: Request, env: Env, creator: Creator): 
     kind,
     target: kind === 'url' ? checkTarget(body.url, request) : file ? file.viewUrl : null,
     text: kind === 'text' ? checkText(body.text) : kind === 'file' ? checkCaption(body.text) : null,
+    access,
     file: null,
     attemptId: null,
     now,
+    writeId: crypto.randomUUID(),
   };
   if (file) {
     if (typeof body.attemptId !== 'string' || !ATTEMPT_ID.test(body.attemptId)) throw new HttpError(400, 'bad-file');
@@ -640,6 +778,136 @@ export async function deleteLink(env: Env, creator: Creator, rawCode: string, re
   return json({ release: ((results[4]?.results ?? []) as ReleaseRow[]).map(releaseView) });
 }
 
+// ─── change who can open ───
+
+interface AccessRow {
+  kind: 'url' | 'text' | 'file';
+  scope_id: string;
+  file_mime: string | null;
+  od_item_id: string | null;
+  od_permissions: string | null;
+  updated_at: number;
+  frozen_at: number | null;
+  disabled_at: number | null;
+}
+
+/**
+ * PATCH /api/links/:code?created=<createdAt> { visibility, allowedEmails?,
+ * updatedAt, attemptId?, file? } → { link, release }: who can open the
+ * link, anyone with it or the people it names, now. Owner and Pro, not
+ * frozen or disabled. `updatedAt` is the link as the client last saw it: if
+ * it changed since (on another device), `409 link-changed`, and nothing
+ * does.
+ *
+ * A file link's `file` is `{ driveId?, itemId, viewUrl, embedUrl?,
+ * permissions }` as for a create, every permission it's to use from now on
+ * (the client asks OneDrive again for ones it keeps: the same ids come
+ * back), under a new `attemptId`. In one transaction the link takes them,
+ * and its old ones that no live link uses any more join the list of
+ * releases, as after a revoke; `release` is that list.
+ */
+export async function changeAccess(request: Request, env: Env, creator: Creator, rawCode: string): Promise<Response> {
+  await requirePro(env, creator);
+  const code = rawCode.toLowerCase();
+  if (!CODE.test(code)) throw new HttpError(404, 'not-found');
+  const createdParam = new URL(request.url).searchParams.get('created');
+  if (createdParam === null || !/^\d{1,16}$/.test(createdParam)) throw new HttpError(400, 'bad-created');
+  const created = Number(createdParam);
+  const body = await readJsonObject(request, ACCESS_BODY_MAX);
+  const access = checkAccess(body);
+  const expected = body.updatedAt;
+  if (typeof expected !== 'number' || !Number.isSafeInteger(expected) || expected < 0) throw new HttpError(400, 'bad-updated');
+
+  const row = await env.DB.prepare(
+    `SELECT kind, scope_id, file_mime, od_item_id, od_permissions, updated_at, frozen_at, disabled_at
+     FROM links WHERE code = ?1 AND owner = ?2 AND created_at = ?3`,
+  )
+    .bind(code, creator.oid, created)
+    .first<AccessRow>();
+  if (!row) throw new HttpError(404, 'not-found');
+  if (row.disabled_at !== null) throw new HttpError(409, 'link-disabled');
+  if (row.frozen_at !== null) throw new HttpError(403, 'link-frozen');
+  if (row.updated_at !== expected) throw new HttpError(409, 'link-changed');
+
+  let share: FileShare | null = null;
+  let attemptId: string | null = null;
+  if (row.kind === 'file') {
+    if (typeof body.file !== 'object' || body.file === null || Array.isArray(body.file)) throw new HttpError(400, 'bad-file');
+    share = checkFileShare(body.file as Record<string, unknown>, access, row.file_mime ?? '');
+    // The same file, in the same place: a new item would be a new link.
+    if (share.itemId !== row.od_item_id) throw new HttpError(409, 'file-changed');
+    if ((row.scope_id === 'private') !== (share.driveId === null)) throw new HttpError(400, 'bad-file');
+    if (typeof body.attemptId !== 'string' || !ATTEMPT_ID.test(body.attemptId)) throw new HttpError(400, 'bad-file');
+    attemptId = body.attemptId;
+  } else if (body.file !== undefined) {
+    throw new HttpError(400, 'bad-file');
+  }
+
+  const now = Math.max(Date.now(), expected + 1);
+  // Counted with creates: a file link's change makes OneDrive permissions too.
+  if ((await countCreate(env, creator.oid, now)) > CREATES_PER_WINDOW) throw new HttpError(429, 'too-many-links');
+
+  // Marks this write, so the statements after it take effect only if it went through.
+  const writeId = crypto.randomUUID();
+  const update = env.DB.prepare(
+    `UPDATE links SET visibility = ?4, allowed_emails = ?5, updated_at = ?6, write_id = ?12,
+       target_url = CASE WHEN kind = 'file' THEN ?7 ELSE target_url END,
+       embed_url = CASE WHEN kind = 'file' THEN ?8 ELSE embed_url END,
+       od_permissions = CASE WHEN kind = 'file' THEN ?9 ELSE od_permissions END
+     WHERE code = ?1 AND owner = ?2 AND created_at = ?3 AND updated_at = ?10
+       AND frozen_at IS NULL AND disabled_at IS NULL
+       AND NOT EXISTS (SELECT 1 FROM link_attempts WHERE owner = ?2 AND attempt_id = ?11)
+     RETURNING ${VIEW_COLUMNS}`,
+  ).bind(
+    code,
+    creator.oid,
+    created,
+    access.visibility,
+    access.visibility === 'private' ? JSON.stringify(access.emails) : null,
+    now,
+    share?.viewUrl ?? null,
+    share?.embedUrl ?? null,
+    share ? storedPermissions(share.permissions) : null,
+    expected,
+    attemptId,
+    writeId,
+  );
+  const statements = [update];
+  if (share) {
+    const write = { code, owner: creator.oid, writeId, now, attemptId };
+    statements.push(...permissionStatements(env, write, { scopeId: row.scope_id, ...share }));
+    // Its old permissions, now that the link lists its new ones: released if
+    // no live link uses them, forgotten if adopted, as after a revoke.
+    const old = JSON.stringify(permissionIdsOf(row.od_permissions));
+    const oldUnused = `owner = ?1 AND item_id = ?2 AND permission_id IN (SELECT value FROM json_each(?3))
+      AND NOT ${usedByLiveLink(null)} AND ${written('?4', '?5')}`;
+    statements.push(
+      env.DB.prepare(
+        `UPDATE od_permissions SET released_at = ?6 WHERE adopted = 0 AND released_at IS NULL AND ${oldUnused}`,
+      ).bind(creator.oid, share.itemId, old, code, writeId, now),
+      env.DB.prepare(`DELETE FROM od_permissions WHERE adopted = 1 AND ${oldUnused}`).bind(
+        creator.oid,
+        share.itemId,
+        old,
+        code,
+        writeId,
+      ),
+      ledgerStatement(env, creator.oid),
+    );
+  }
+  const results = await env.DB.batch(statements);
+  const changed = results[0]?.results[0] as LinkRow | undefined;
+  if (!changed) {
+    if (attemptId && (await attemptTaken(env, { owner: creator.oid, attemptId }))) {
+      throw new HttpError(409, 'attempt-cancelled');
+    }
+    // Changed, revoked, frozen or disabled between the read and the write.
+    throw new HttpError(409, 'link-changed');
+  }
+  const release = share ? ((results.at(-1)?.results ?? []) as ReleaseRow[]).map(releaseView) : [];
+  return json({ link: linkView(changed), release });
+}
+
 // ─── releases ───
 
 /** GET /api/releases → { release }: the OneDrive permissions waiting on the app to remove them. */
@@ -657,7 +925,7 @@ const CONFIRM_MAX = 100;
  */
 export async function confirmReleases(request: Request, env: Env, creator: Creator): Promise<Response> {
   // A full batch of the longest ids allowed, with room to spare.
-  const body = await readJsonObject(request, CONFIRM_MAX * 512);
+  const body = await readJsonObject(request, CONFIRM_MAX * 1024);
   if (!Array.isArray(body.release) || body.release.length === 0 || body.release.length > CONFIRM_MAX) {
     throw new HttpError(400, 'bad-release');
   }
@@ -675,9 +943,10 @@ export async function confirmReleases(request: Request, env: Env, creator: Creat
 }
 
 /**
- * POST /api/releases { attemptId, scopeId, driveId?, itemId, permissionIds (0–2) }
- * — the app made these permissions for a create (`attemptId`) mb.direct may
- * not have recorded: it was refused, or its answer was lost. In one
+ * POST /api/releases { attemptId, scopeId, driveId?, itemId, permissionIds (0–25) }
+ * — the app made these permissions for a create or a change of access
+ * (`attemptId`) mb.direct may not have recorded: it was refused, or its
+ * answer was lost. In one
  * transaction the attempt is cancelled, so if that create is still on its
  * way it's refused when it lands; the permissions are marked Milkbox's
  * (never adopted); and any no live link uses join the list of releases →
@@ -688,7 +957,8 @@ export async function confirmReleases(request: Request, env: Env, creator: Creat
  * and an account with RELEASES_MAX waiting is refused until it removes some.
  */
 export async function reportPermissions(request: Request, env: Env, creator: Creator): Promise<Response> {
-  const body = await readJsonObject(request);
+  // 25 invites' ids at their longest.
+  const body = await readJsonObject(request, 16 * 1024);
   const { attemptId, scopeId, itemId, permissionIds } = body;
   if (typeof attemptId !== 'string' || !ATTEMPT_ID.test(attemptId)) throw new HttpError(400, 'bad-attempt');
   const driveId = body.driveId === undefined || body.driveId === null ? null : body.driveId;
@@ -697,7 +967,7 @@ export async function reportPermissions(request: Request, env: Env, creator: Cre
   if ((scopeId === 'private') !== (driveId === null)) throw new HttpError(400, 'bad-file');
   if (typeof itemId !== 'string' || !ITEM_ID.test(itemId)) throw new HttpError(400, 'bad-file');
   // None: an attempt whose permissions a later one took over, cancelled all the same.
-  if (!Array.isArray(permissionIds) || permissionIds.length > 2) throw new HttpError(400, 'bad-file');
+  if (!Array.isArray(permissionIds) || permissionIds.length > MAX_EMAILS) throw new HttpError(400, 'bad-file');
   for (const id of permissionIds) {
     if (typeof id !== 'string' || !PERMISSION_ID.test(id)) throw new HttpError(400, 'bad-file');
   }

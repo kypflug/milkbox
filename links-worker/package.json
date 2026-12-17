@@ -3,9 +3,9 @@
   "private": true,
   "version": "0.1.0",
   "type": "module",
-  "description": "Milkbox Pro link service at mb.direct: upgrade codes now, short links next.",
+  "description": "Milkbox Pro link service at mb.direct: upgrade codes and short links.",
   "scripts": {
-    "dev": "wrangler dev",
+    "dev": "wrangler dev --var SITE_ORIGIN:http://localhost:8787",
     "types": "wrangler types",
     "migrate:local": "wrangler d1 migrations apply milkbox-links --local",
     "deploy": "wrangler deploy"

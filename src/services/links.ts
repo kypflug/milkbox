@@ -7,26 +7,30 @@
  * Pro on: the mirror refreshes whenever the Pro record does (launch, focus,
  * opening Settings), and an account without that record has none.
  *
- * Links are public, to URL, text and file drops (phases 2 and 3). A link
+ * Links go to URL, text and file drops, public or private (phases 2–4).
+ * A private link names the people who may open it, by address. A link
  * holds a copy of its drop as it was made; editing or deleting the drop
- * doesn't change it yet. A file link also needs OneDrive sharing links on
- * the file (link-sharing.ts): made before the link, and removed when no
- * link uses them any more. Making, revoking and erasing go through there,
- * under its lock.
+ * doesn't change it yet. A file link also needs OneDrive permissions on the
+ * file (link-sharing.ts): sharing links, or an invite per person, made
+ * before the link, and removed when no link uses them any more. Making,
+ * changing who can open, revoking and erasing go through there, under its
+ * lock.
  */
 
 import { onBroadcast, postBroadcast } from './broadcast';
 import { getSetting, putSetting } from './db';
 import {
+  changeShortLinkAccess,
   createShortLink,
   deleteMyData,
   deleteShortLink,
   listShortLinks,
   validateShortLink,
+  type LinkAccess,
   type NewShortLink,
   type ShortLink,
 } from './links-api';
-import { createWithSharedFile, eraseWithReleases, FileGoneError, flushReleases, revokeWithReleases } from './link-sharing';
+import { eraseWithReleases, FileGoneError, flushReleases, revokeWithReleases, shareFile } from './link-sharing';
 import type { DropMeta } from '../types';
 import { getProRecord, onProChange, refreshPro, type ProRecord } from './pro';
 
@@ -242,19 +246,26 @@ export async function createLink(input: NewShortLink): Promise<ShortLink> {
 }
 
 /**
- * A file or image drop's link: OneDrive's sharing links on the file first
- * (the share tier: ConsentRequiredError until it's granted), then the link.
- * If mb.direct doesn't make it, what this attempt made on OneDrive is
- * removed again unless a link uses it, never what the owner made there.
+ * A file or image drop's link: OneDrive's permissions on the file first
+ * (sharing links, or an invite per person; the share tier:
+ * ConsentRequiredError until it's granted), then the link. If mb.direct
+ * doesn't make it, what this attempt made on OneDrive is removed again
+ * unless a link uses it, never what the owner made there.
  */
-export async function createFileLink(drop: DropMeta, scopeId: string, name?: string): Promise<ShortLink> {
+export async function createFileLink(
+  drop: DropMeta,
+  scopeId: string,
+  opts: { name?: string; access: LinkAccess },
+): Promise<ShortLink> {
   const file = drop.file;
   if (!file?.path) throw new FileGoneError();
-  return createWithSharedFile({ scopeId, path: file.path, preview: drop.kind === 'image' }, shared =>
+  const { name, access } = opts;
+  return shareFile({ scopeId, path: file.path, access, preview: drop.kind === 'image' }, shared =>
     createLink({
       kind: 'file',
       dropId: drop.id,
       scopeId,
+      access,
       attemptId: shared.attemptId,
       ...(name ? { name } : {}),
       file: {
@@ -272,6 +283,43 @@ export async function createFileLink(drop: DropMeta, scopeId: string, name?: str
       ...(drop.text?.trim() ? { text: drop.text } : {}),
     }),
   );
+}
+
+/**
+ * Change who can open a link: anyone with it, or the people it names. A
+ * file link's OneDrive permissions change with it (link-sharing.ts): the
+ * new ones are made first, and the old ones no link uses any more are
+ * removed after. `drop` is the link's drop, to find its file.
+ */
+export async function changeLinkAccess(link: ShortLink, drop: DropMeta, access: LinkAccess): Promise<ShortLink> {
+  let changed: ShortLink;
+  if (link.kind === 'file') {
+    const file = drop.file;
+    if (!file?.path) throw new FileGoneError();
+    ({ link: changed } = await shareFile(
+      { scopeId: link.scopeId, path: file.path, access, preview: drop.kind === 'image' },
+      async shared => {
+        const { attemptId, ...share } = shared;
+        const answer = await changeShortLinkAccess(link, access, { share, attemptId });
+        await changeMirror(links => withChanged(links, answer.link));
+        return answer;
+      },
+      answer => answer.release,
+    ));
+  } else {
+    ({ link: changed } = await changeShortLinkAccess(link, access));
+    await changeMirror(links => withChanged(links, changed));
+  }
+  return changed;
+}
+
+/**
+ * The list with a changed link in it, unless what's there is newer: the
+ * answer to a change can arrive after a refresh that already saw a later
+ * change from another device.
+ */
+export function withChanged(links: ShortLink[], changed: ShortLink): ShortLink[] {
+  return links.map(other => (sameLink(other, changed) && other.updatedAt <= changed.updatedAt ? changed : other));
 }
 
 /** Whether two entries are the same link: a custom name made again is a new one. */

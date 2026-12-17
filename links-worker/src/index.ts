@@ -1,7 +1,7 @@
 /**
  * Milkbox Pro link service at https://mb.direct (docs/SHORT_LINKS_SPEC.md):
- * Pro entitlement and upgrade codes, and short links. Phase 2 makes and
- * resolves public URL and text links.
+ * Pro entitlement and upgrade codes, and short links: public and private
+ * URL, text and file links, with visitor sign-in for private ones.
  *
  * The Worker never calls Graph and never sees a Graph token. It logs nothing
  * personal: no tokens, emails, codes, account ids or IPs.
@@ -11,6 +11,7 @@ import { deleteMe, getMe, listCodes, mintCode, pruneRedeemAttempts, redeem, revo
 import { corsHeaders, errorJson, HttpError, noContent, page, text, withHeaders } from './http';
 import { bearer, verifyCreatorToken } from './jwt';
 import {
+  changeAccess,
   checkNameAvailable,
   confirmReleases,
   createLink,
@@ -23,6 +24,7 @@ import {
 import { codeFromPath } from './names';
 import { HOME_PAGE, NOT_FOUND_PAGE } from './pages';
 import { resolve } from './resolve';
+import { finishSignIn, signOut, startSignIn } from './visitors';
 
 async function api(request: Request, env: Env, url: URL): Promise<Response> {
   const cors = corsHeaders(request, env);
@@ -68,6 +70,7 @@ async function route(request: Request, env: Env, path: string): Promise<Response
   const link = /^\/api\/links\/([^/]+)$/.exec(path);
   if (link?.[1]) {
     if (method === 'DELETE') return deleteLink(env, creator, link[1], request);
+    if (method === 'PATCH') return changeAccess(request, env, creator, link[1]);
     throw new HttpError(405, 'method-not-allowed');
   }
   const name = /^\/api\/names\/([^/]+)$/.exec(path);
@@ -111,6 +114,11 @@ async function asset(request: Request, env: Env): Promise<Response> {
 }
 
 async function site(request: Request, env: Env, ctx: ExecutionContext, url: URL): Promise<Response> {
+  // Microsoft's form post, the one route that takes a POST.
+  if (url.pathname === '/auth/callback') {
+    if (request.method === 'POST') return finishSignIn(request, env);
+    return new Response(null, { status: 405, headers: { Allow: 'POST', 'Cache-Control': 'no-store' } });
+  }
   if (request.method !== 'GET' && request.method !== 'HEAD') {
     return new Response(null, { status: 405, headers: { Allow: 'GET, HEAD', 'Cache-Control': 'no-store' } });
   }
@@ -118,6 +126,8 @@ async function site(request: Request, env: Env, ctx: ExecutionContext, url: URL)
   if (url.pathname === '/') response = page(HOME_PAGE);
   else if (url.pathname === '/.well-known/security.txt') response = text(securityTxt());
   else if (url.pathname.startsWith('/_/')) response = await asset(request, env);
+  else if (url.pathname === '/auth/start') response = await startSignIn(request, env);
+  else if (url.pathname === '/auth/signout') response = signOut(request);
   else {
     const code = codeFromPath(url.pathname);
     response = code ? await resolve(request, env, ctx, code) : page(NOT_FOUND_PAGE, 404);

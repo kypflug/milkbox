@@ -1,25 +1,49 @@
 /**
  * The link sheet (Milkbox Pro): a drop's short links, and making a new one.
  *
- * Each link shows its address with Copy, Share and a QR code, how often it
- * was opened, and Revoke. A new link is public ("Anyone with the link"), with
- * an optional custom name checked as it's typed. Making one needs a
- * connection; nothing is queued. Everything mb.direct returns is escaped
- * before it's drawn.
+ * Each link shows its address with Copy, Share and a QR code, who can open
+ * it and how often it was opened, Access and Revoke. A new link is public
+ * ("Anyone with the link") or private ("Only people I name", by address),
+ * with an optional custom name checked as it's typed; Access changes that
+ * choice later. Making or changing a link needs a connection; nothing is
+ * queued. Everything mb.direct returns is escaped before it's drawn.
  *
- * A file or image drop's link also puts OneDrive sharing links on the file,
- * which needs the share tier: the first time, the sheet hands over to the
- * consent flow, and comes back after it.
+ * A file or image drop's link also puts OneDrive permissions on the file
+ * (a sharing link, or an invite per person), which needs the share tier:
+ * the first time, the sheet hands over to the consent flow, and comes back
+ * after it.
  */
 
 import QRCode from 'qrcode';
 import { showToast } from '../components/toast';
-import { ConsentRequiredError } from '../services/auth';
+import { ConsentRequiredError, getUserEmail } from '../services/auth';
 import { startLinkConsent } from '../services/chat-flows';
 import { GraphHttpError } from '../services/graph';
-import { FileGoneError } from '../services/link-sharing';
-import { checkLinkName, LinksHttpError, shortUrlFor, shortUrlLabel, type NameCheck, type ShortLink } from '../services/links-api';
-import { createFileLink, createLink, isLive, linksForDrop, onLinksChange, revokeLink, sameLink } from '../services/links';
+import { FileGoneError, HostOnlyError, InviteProblemError, OneDriveAnswerError, ownsFiles } from '../services/link-sharing';
+import {
+  checkLinkName,
+  EMAIL,
+  LinksHttpError,
+  MAX_EMAIL,
+  MAX_NAMED,
+  shortUrlFor,
+  shortUrlLabel,
+  type LinkAccess,
+  type NameCheck,
+  type ShortLink,
+} from '../services/links-api';
+import {
+  changeLinkAccess,
+  createFileLink,
+  createLink,
+  isLive,
+  linksForDrop,
+  onLinksChange,
+  refreshLinks,
+  revokeLink,
+  sameLink,
+  withChanged,
+} from '../services/links';
 import type { DropMeta } from '../types';
 import { escapeAttr, escapeHtml } from '../utils/storage';
 import { openModal } from './chat-sheets';
@@ -56,11 +80,42 @@ export function describeLinkError(err: unknown): string {
         return 'mb.direct couldn’t use OneDrive’s link for this file. Try again.';
       case 'update-app':
         return 'This version of Milkbox can’t do that. Reload the app and try again.';
+      case 'bad-emails':
+        return `Check the addresses: at most ${MAX_NAMED}, each a whole email address.`;
+      case 'link-changed':
+        return 'This link changed on another device. Check it and try again.';
+      case 'link-disabled':
+        return 'This link has been disabled, so it can’t be changed.';
+      case 'link-frozen':
+        return 'This account isn’t Pro any more, so it can’t change links.';
+      case 'file-changed':
+        return 'This drop’s file has changed since the link was made. Make a new link instead.';
+      case 'attempt-cancelled':
+        return 'That didn’t go through. Try again.';
       default:
         return `mb.direct couldn’t do that (error ${err.status}). Try again.`;
     }
   }
   if (err instanceof FileGoneError) return 'This drop’s file isn’t in OneDrive any more, so it can’t be shared.';
+  if (err instanceof HostOnlyError) return HOST_ONLY_TEXT;
+  if (err instanceof InviteProblemError) {
+    const [first = '', second = ''] = err.emails;
+    switch (err.reason) {
+      case 'no-account':
+        return err.emails.length === 1
+          ? `${first} has no Microsoft account, so OneDrive can’t share with it. Fix or remove it.`
+          : `${err.emails.length} addresses have no Microsoft account, so OneDrive can’t share with them. Fix or remove them.`;
+      case 'same-account':
+        return `${first} and ${second} are the same Microsoft account. Keep one of them.`;
+      case 'refused':
+        return `OneDrive won’t share with ${first}. If it’s your own address, you don’t need to name it.`;
+      case 'unremovable':
+        return err.emails.length === 1
+          ? `OneDrive couldn’t take access back from ${first} later, so Milkbox won’t share this file with it. Remove it.`
+          : `OneDrive couldn’t take access back from ${err.emails.length} of these addresses later, so Milkbox won’t share this file with them. Remove them.`;
+    }
+  }
+  if (err instanceof OneDriveAnswerError) return 'OneDrive sent an unexpected answer. Try again.';
   if (err instanceof GraphHttpError) return `OneDrive couldn’t share this file (error ${err.status}). Try again.`;
   if (err instanceof ConsentRequiredError) {
     return err.tier === 'links'
@@ -81,6 +136,13 @@ export function linkActivity(link: ShortLink): string {
   if (link.opens === 0) return 'Not opened yet';
   const times = link.opens === 1 ? 'Opened once' : `Opened ${link.opens.toLocaleString()} times`;
   return link.lastOpenedAt ? `${times} · last ${formatDate(link.lastOpenedAt)}` : times;
+}
+
+/** "Anyone with the link", or how many people a private link names. */
+export function linkAudience(link: Pick<ShortLink, 'visibility' | 'allowedEmails'>): string {
+  if (link.visibility === 'public') return 'Anyone with the link';
+  const count = link.allowedEmails.length;
+  return count === 1 ? 'Private · 1 person' : `Private · ${count} people`;
 }
 
 /** The confirm before a revoke: a random code is gone for good, a custom name is held for 30 days. */
@@ -104,15 +166,186 @@ function nameProblemText(check: NameCheck): string {
   }
 }
 
-/** What a new link does, said before it's made. */
-function createIntro(drop: DropMeta): string {
+/**
+ * What a new link does, said before it's made. A private file link limits
+ * the link, not the file: other sharing the file has stays, and a revoke
+ * removes only what Milkbox added and no other link uses. Both are said.
+ */
+function createIntro(drop: DropMeta, named: boolean): string {
   if (drop.kind === 'file' || drop.kind === 'image') {
     const kept = drop.text?.trim() ? 'the file’s name and caption as they are' : 'the file’s name as it is';
-    return `Anyone with the link can open this file in OneDrive and download it. The link’s page keeps
-      ${kept} now. Revoking the link also removes its OneDrive sharing link.`;
+    return named
+      ? `Only the people you name can open this link. Milkbox shares the file with them in OneDrive, which doesn’t
+        email them. Anyone it’s already shared with keeps their access. The link’s page keeps ${kept} now.
+        Revoking the link removes the access Milkbox added, unless another of your links uses it.`
+      : `Anyone with the link can open this file in OneDrive and download it. The link’s page keeps
+        ${kept} now. Revoking the link removes the OneDrive sharing link Milkbox added, unless another of your
+        links uses it.`;
   }
-  return `Anyone with the link can open it. It keeps a copy of this drop as it is now,
+  const who = named
+    ? 'Only the people you name can open it, once they sign in with a Microsoft account for their address.'
+    : 'Anyone with the link can open it.';
+  return `${who} It keeps a copy of this drop as it is now,
       so editing or deleting the drop won’t change it: revoke it here instead.`;
+}
+
+// ─── who can open it ───
+
+/** A guest can't see who else a chat's file is shared with, so can't name people on it safely (link-sharing.ts). */
+const HOST_ONLY_TEXT = 'Only this chat’s host can share its files with named people.';
+
+const PROBLEM_TEXT: Record<InviteProblemError['reason'], string> = {
+  'no-account': 'No Microsoft account for this address',
+  'same-account': 'The same Microsoft account as another address here',
+  refused: 'OneDrive won’t share with this address',
+  unremovable: 'OneDrive couldn’t take access back from this address',
+};
+
+/** The choice between anyone and named people, and the people. `id` keeps two pickers' radios apart. */
+function accessPickerHtml(id: string): string {
+  return `
+    <fieldset class="link-access">
+      <legend class="chat-field-label" data-legend>Who can open it</legend>
+      <label class="link-access-option"><input type="radio" name="${id}-access" value="public" checked> Anyone with the link</label>
+      <label class="link-access-option"><input type="radio" name="${id}-access" value="private"> Only people I name</label>
+      <p class="chat-modal-hint" data-host-only hidden>${HOST_ONLY_TEXT}</p>
+    </fieldset>
+    <div class="link-people" data-people hidden>
+      <ul class="link-chips" data-chips aria-label="People who can open it" hidden></ul>
+      <input class="chat-field-input" type="email" data-person maxlength="${MAX_EMAIL}" placeholder="Add an email address"
+             autocomplete="off" autocapitalize="none" spellcheck="false" enterkeyhint="enter" aria-label="Email address to add">
+      <p class="chat-modal-hint" data-people-status aria-live="polite"></p>
+      <p class="chat-modal-hint">They sign in with a Microsoft account for that address to open it. You can always open your own links.</p>
+    </div>`;
+}
+
+interface AccessPicker {
+  named(): boolean;
+  /** The choice, or null for named people with nobody named yet. */
+  value(): LinkAccess | null;
+  /** Something is typed that isn't a person yet. */
+  hasTyped(): boolean;
+  /** Add what's typed; false, with why shown, if any of it can't be. */
+  takeTyped(): boolean;
+  set(access: LinkAccess): void;
+  /** Mark the addresses OneDrive wouldn't invite, until they're removed. */
+  markProblem(err: InviteProblemError): void;
+  /** A file in a chat someone else hosts: it can't name people, and says why. */
+  hostOnly(): void;
+}
+
+function bindAccessPicker(root: HTMLElement, id: string, onChange: () => void): AccessPicker {
+  const radios = [...root.querySelectorAll<HTMLInputElement>(`input[name="${id}-access"]`)];
+  const people = root.querySelector<HTMLElement>('[data-people]')!;
+  const chips = root.querySelector<HTMLElement>('[data-chips]')!;
+  const input = root.querySelector<HTMLInputElement>('[data-person]')!;
+  const status = root.querySelector<HTMLElement>('[data-people-status]')!;
+  let emails: string[] = [];
+  const problems = new Map<string, string>();
+
+  const named = () => radios.some(radio => radio.checked && radio.value === 'private');
+
+  function draw(): void {
+    people.hidden = !named();
+    chips.hidden = emails.length === 0;
+    chips.innerHTML = emails
+      .map(email => {
+        const problem = problems.get(email);
+        return `
+          <li class="link-chip${problem ? ' link-chip-bad' : ''}">
+            <span class="link-chip-text">${escapeHtml(email)}</span>
+            ${problem ? `<span class="link-chip-problem">${escapeHtml(problem)}</span>` : ''}
+            <button class="link-chip-remove" type="button" data-remove="${escapeAttr(email)}"
+                    aria-label="Remove ${escapeAttr(email)}">×</button>
+          </li>`;
+      })
+      .join('');
+    const full = emails.length >= MAX_NAMED;
+    input.disabled = full;
+    input.placeholder = full ? `That’s ${MAX_NAMED}, the most a link can name` : 'Add an email address';
+  }
+
+  /** Why it can't be added, or null once it is (or already was). */
+  function add(raw: string): string | null {
+    const email = raw.trim().replace(/^mailto:/i, '').toLowerCase();
+    if (!email) return null;
+    if (email.length > MAX_EMAIL || !EMAIL.test(email)) return `“${raw.trim()}” doesn’t look like an email address.`;
+    // The owner opens their own links signed in as themselves, and OneDrive won't invite them.
+    if (email === getUserEmail().trim().toLowerCase()) return 'That’s you: you can always open your own links.';
+    if (emails.includes(email)) return null;
+    if (emails.length >= MAX_NAMED) return `A link can name at most ${MAX_NAMED} people.`;
+    emails = [...emails, email];
+    return null;
+  }
+
+  function takeTyped(): boolean {
+    // Left over from before switching back to anyone: it names nobody.
+    if (!named()) return true;
+    let problem: string | null = null;
+    const kept: string[] = [];
+    for (const part of input.value.split(/[\s,;]+/).filter(Boolean)) {
+      const why = add(part);
+      if (why) {
+        problem ??= why;
+        kept.push(part);
+      }
+    }
+    input.value = kept.join(', ');
+    status.textContent = problem ?? '';
+    draw();
+    onChange();
+    return problem === null;
+  }
+
+  for (const radio of radios) {
+    radio.addEventListener('change', () => {
+      draw();
+      onChange();
+      if (named() && emails.length === 0) input.focus();
+    });
+  }
+  input.addEventListener('keydown', event => {
+    if ((event.key === 'Enter' || event.key === ',' || event.key === ';') && input.value.trim()) {
+      event.preventDefault();
+      takeTyped();
+    }
+  });
+  input.addEventListener('input', () => {
+    status.textContent = '';
+    onChange();
+  });
+  chips.addEventListener('click', event => {
+    const email = (event.target as HTMLElement).closest<HTMLElement>('[data-remove]')?.dataset.remove;
+    if (!email) return;
+    emails = emails.filter(other => other !== email);
+    problems.delete(email);
+    draw();
+    onChange();
+    input.focus();
+  });
+
+  return {
+    named,
+    value: () => (named() ? (emails.length ? { visibility: 'private', emails: [...emails] } : null) : { visibility: 'public' }),
+    hasTyped: () => input.value.trim().length > 0,
+    takeTyped,
+    set(access) {
+      for (const radio of radios) radio.checked = radio.value === access.visibility;
+      emails = access.visibility === 'private' ? [...access.emails] : [];
+      problems.clear();
+      input.value = '';
+      status.textContent = '';
+      draw();
+    },
+    markProblem(err) {
+      for (const email of err.emails) problems.set(email, PROBLEM_TEXT[err.reason]);
+      draw();
+    },
+    hostOnly() {
+      for (const radio of radios) radio.disabled = radio.value === 'private' && !radio.checked;
+      root.querySelector<HTMLElement>('[data-host-only]')!.hidden = false;
+    },
+  };
 }
 
 export function showLinkSheet(drop: DropMeta, scopeId: string): void {
@@ -128,8 +361,19 @@ export function showLinkSheet(drop: DropMeta, scopeId: string): void {
     <div class="chat-modal-actions" data-link-another hidden>
       <button class="chat-modal-secondary" type="button" data-action="another">Make another link</button>
     </div>
-    <form class="link-create" data-link-create hidden>
-      <p class="chat-modal-text">${createIntro(drop)}</p>
+    <form class="link-create" data-link-access-form novalidate hidden>
+      ${accessPickerHtml('edit')}
+      <p class="chat-modal-hint" data-access-file hidden>The OneDrive sharing Milkbox added for this link changes to match.
+        Sharing you set up in OneDrive, or that your other links use, stays.</p>
+      <p class="chat-modal-hint" data-access-offline hidden>Changing a link needs a connection.</p>
+      <div class="chat-modal-actions">
+        <button class="chat-modal-secondary" type="button" data-action="cancel-access">Cancel</button>
+        <button class="chat-modal-primary" type="submit" data-action="save-access">Save</button>
+      </div>
+    </form>
+    <form class="link-create" data-link-create novalidate hidden>
+      <p class="chat-modal-text" data-create-intro>${createIntro(drop, false)}</p>
+      ${accessPickerHtml('new')}
       <label class="chat-field-label" for="linkNameInput">Custom name (optional)</label>
       <div class="link-name-row">
         <span class="link-name-prefix">${escapeHtml(shortUrlLabel(''))}</span>
@@ -156,10 +400,25 @@ export function showLinkSheet(drop: DropMeta, scopeId: string): void {
   const nameStatus = form.querySelector<HTMLElement>('[data-name-status]')!;
   const offline = form.querySelector<HTMLElement>('[data-offline]')!;
   const createButton = form.querySelector<HTMLButtonElement>('[data-action="create"]')!;
+  const intro = form.querySelector<HTMLElement>('[data-create-intro]')!;
+  const accessForm = body.querySelector<HTMLFormElement>('[data-link-access-form]')!;
+  const accessLegend = accessForm.querySelector<HTMLElement>('[data-legend]')!;
+  const accessFile = accessForm.querySelector<HTMLElement>('[data-access-file]')!;
+  const accessOffline = accessForm.querySelector<HTMLElement>('[data-access-offline]')!;
+  const saveButton = accessForm.querySelector<HTMLButtonElement>('[data-action="save-access"]')!;
 
   let links: ShortLink[] = [];
   let qrFor: string | null = null;
   let creating = false;
+  /** The link whose access is being changed, if any. */
+  let editing: ShortLink | null = null;
+  let saving = false;
+  const picker = bindAccessPicker(form, 'new', () => {
+    intro.textContent = createIntro(drop, picker.named());
+    showNameStatus();
+    updateCreate();
+  });
+  const accessPicker = bindAccessPicker(accessForm, 'edit', () => updateSave());
   /** The custom name as last checked: its check, or null while one is due or running. */
   let nameState: { name: string; check: NameCheck | null } = { name: '', check: null };
   let checkTimer: ReturnType<typeof setTimeout> | undefined;
@@ -169,7 +428,7 @@ export function showLinkSheet(drop: DropMeta, scopeId: string): void {
     clearTimeout(checkTimer);
     unsubscribeLinks();
     window.removeEventListener('online', onOnline);
-    window.removeEventListener('offline', updateCreate);
+    window.removeEventListener('offline', onOffline);
   }
 
   function rowHtml(link: ShortLink): string {
@@ -178,13 +437,16 @@ export function showLinkSheet(drop: DropMeta, scopeId: string): void {
       <li class="link-row" data-code="${code}">
         <div class="link-row-main">
           <span class="link-row-url">${escapeHtml(shortUrlLabel(link.code))}</span>
-          <span class="link-row-meta">${escapeHtml(linkActivity(link))}</span>
+          <span class="link-row-meta">${escapeHtml(`${linkAudience(link)} · ${linkActivity(link)}`)}</span>
         </div>
         <div class="link-row-actions">
           <button class="chat-modal-secondary link-row-button" type="button" data-link-action="copy" data-code="${code}">Copy</button>
           ${'share' in navigator ? `<button class="chat-modal-secondary link-row-button" type="button" data-link-action="share" data-code="${code}">Share</button>` : ''}
           <button class="chat-modal-secondary link-row-button" type="button" data-link-action="qr" data-code="${code}"
                   aria-pressed="${qrFor === link.code}">QR</button>
+          <button class="chat-modal-secondary link-row-button" type="button" data-link-action="access" data-code="${code}"
+                  data-created="${link.createdAt}" aria-pressed="${editing !== null && sameLink(editing, link)}"
+                  ${creating || saving ? 'disabled' : ''}>Access</button>
           <button class="chat-modal-danger link-row-button" type="button" data-link-action="revoke" data-code="${code}"
                   data-created="${link.createdAt}">Revoke</button>
         </div>
@@ -207,14 +469,20 @@ export function showLinkSheet(drop: DropMeta, scopeId: string): void {
   }
 
   function draw(opts: { showForm?: boolean } = {}): void {
+    // Revoked meanwhile (here, in another tab or on another device): nothing left to change.
+    if (editing && !links.some(link => sameLink(link, editing!))) editing = null;
     list.innerHTML = links.map(rowHtml).join('');
     list.hidden = links.length === 0;
     counts.hidden = links.length === 0;
-    const showForm = opts.showForm ?? links.length === 0;
+    const showForm = !editing && (opts.showForm ?? links.length === 0);
     form.hidden = !showForm;
-    another.hidden = showForm || links.length === 0;
-    if (!links.some(link => link.code === qrFor)) void showQr(links[0]?.code ?? null);
+    accessForm.hidden = !editing;
+    another.hidden = showForm || editing !== null || links.length === 0;
+    // The editor takes the QR code's place, so it's in view.
+    if (editing) void showQr(null);
+    else if (!links.some(link => link.code === qrFor)) void showQr(links[0]?.code ?? null);
     updateCreate();
+    updateSave();
   }
 
   // ─── the custom name ───
@@ -232,7 +500,43 @@ export function showLinkSheet(drop: DropMeta, scopeId: string): void {
   function updateCreate(): void {
     const online = navigator.onLine;
     offline.hidden = online;
-    createButton.disabled = creating || !online || !nameReady();
+    const accessReady = picker.value() !== null || picker.hasTyped();
+    createButton.disabled = creating || !online || !nameReady() || !accessReady;
+  }
+
+  function updateSave(): void {
+    const online = navigator.onLine;
+    accessOffline.hidden = online;
+    const accessReady = accessPicker.value() !== null || accessPicker.hasTyped();
+    saveButton.disabled = saving || !online || !accessReady;
+  }
+
+  /**
+   * While a create or a change is on its way, its form and every link's
+   * Access button wait for it. There's one editor, and the answer closes it,
+   * marks its addresses, or leaves for Microsoft's consent page: it has to be
+   * the one that was sent, with nothing typed since.
+   */
+  function updateBusy(): void {
+    form.inert = creating;
+    accessForm.inert = saving;
+    createButton.textContent = creating ? 'Creating…' : 'Create link';
+    saveButton.textContent = saving ? 'Saving…' : 'Save';
+    for (const button of list.querySelectorAll<HTMLButtonElement>('[data-link-action="access"]')) {
+      button.disabled = creating || saving;
+    }
+    updateCreate();
+    updateSave();
+  }
+
+  /** It failed, and the form is there to try again: focus, which waiting took away, goes back to it. */
+  function refocus(button: HTMLButtonElement): void {
+    if (document.activeElement === document.body && button.offsetParent !== null) button.focus();
+  }
+
+  function onOffline(): void {
+    updateCreate();
+    updateSave();
   }
 
   function nameWellFormed(name: string): boolean {
@@ -248,6 +552,18 @@ export function showLinkSheet(drop: DropMeta, scopeId: string): void {
       void checkName(name);
     }
     updateCreate();
+    updateSave();
+  }
+
+  /** A checked name's status; whether guessing it opens the link depends on who it's for. */
+  function showNameStatus(): void {
+    const check = nameState.check;
+    if (!check || nameState.name !== typedName()) return;
+    nameStatus.textContent = check.available
+      ? picker.named()
+        ? 'Available. Only the people you name can open it, even if someone guesses the name.'
+        : 'Available. Anyone who guesses this name can open the link.'
+      : nameProblemText(check);
   }
 
   async function checkName(name: string): Promise<void> {
@@ -256,9 +572,7 @@ export function showLinkSheet(drop: DropMeta, scopeId: string): void {
       const check = await checkLinkName(name);
       if (seq !== checkSeq || typedName() !== name) return;
       nameState = { name, check };
-      nameStatus.textContent = check.available
-        ? 'Available. Anyone who guesses this name can open the link.'
-        : nameProblemText(check);
+      showNameStatus();
     } catch (err) {
       if (seq !== checkSeq) return;
       nameStatus.textContent = describeLinkError(err);
@@ -291,16 +605,29 @@ export function showLinkSheet(drop: DropMeta, scopeId: string): void {
 
   // ─── create ───
 
+  /** Shared by create and Access: the first file link (or invite) asks Microsoft, and this sheet opens again after. */
+  function failed(err: unknown, picked: AccessPicker): void {
+    if (err instanceof ConsentRequiredError && err.tier === 'share') {
+      modal.close();
+      startLinkConsent(scopeId, drop.id);
+      return;
+    }
+    if (err instanceof InviteProblemError) picked.markProblem(err);
+    showToast(describeLinkError(err), 'error');
+  }
+
   form.addEventListener('submit', async event => {
     event.preventDefault();
-    if (createButton.disabled) return;
+    if (createButton.disabled || !picker.takeTyped()) return;
+    const access = picker.value();
+    if (!access) return;
     creating = true;
-    updateCreate();
+    updateBusy();
     try {
       const name = typedName();
-      const base = { dropId: drop.id, scopeId, ...(name ? { name } : {}) };
+      const base = { dropId: drop.id, scopeId, access, ...(name ? { name } : {}) };
       const link = isFile
-        ? await createFileLink(drop, scopeId, name || undefined)
+        ? await createFileLink(drop, scopeId, { access, ...(name ? { name } : {}) })
         : drop.kind === 'link'
           ? await createLink({ ...base, kind: 'url', url: drop.url ?? '' })
           : await createLink({ ...base, kind: 'text', text: drop.text ?? '' });
@@ -308,26 +635,71 @@ export function showLinkSheet(drop: DropMeta, scopeId: string): void {
       nameInput.value = '';
       nameState = { name: '', check: null };
       nameStatus.textContent = '';
+      picker.set({ visibility: 'public' });
+      intro.textContent = createIntro(drop, false);
       qrFor = null;
       draw({ showForm: false });
       showToast('Link created');
     } catch (err) {
-      if (err instanceof ConsentRequiredError && err.tier === 'share') {
-        // The first file link: Microsoft asks, and this sheet opens again after.
-        modal.close();
-        startLinkConsent(scopeId, drop.id);
-        return;
-      }
-      showToast(describeLinkError(err), 'error');
+      failed(err, picker);
     } finally {
       creating = false;
-      updateCreate();
+      updateBusy();
+      refocus(createButton);
     }
   });
 
   another.querySelector('[data-action="another"]')!.addEventListener('click', () => {
     draw({ showForm: true });
     nameInput.focus();
+  });
+
+  // ─── who can open a link ───
+
+  function openAccess(link: ShortLink): void {
+    editing = link;
+    accessLegend.textContent = `Who can open ${shortUrlLabel(link.code)}?`;
+    accessFile.hidden = link.kind !== 'file';
+    accessPicker.set(link.visibility === 'private' ? { visibility: 'private', emails: link.allowedEmails } : { visibility: 'public' });
+    draw();
+    accessForm.scrollIntoView({ block: 'nearest' });
+  }
+
+  accessForm.querySelector('[data-action="cancel-access"]')!.addEventListener('click', () => {
+    editing = null;
+    draw();
+  });
+
+  accessForm.addEventListener('submit', async event => {
+    event.preventDefault();
+    if (saveButton.disabled || !editing || !accessPicker.takeTyped()) return;
+    const access = accessPicker.value();
+    if (!access) return;
+    // As the editor showed it: a change on another device since is refused
+    // (link-changed), not overwritten unseen.
+    const link = editing;
+    saving = true;
+    updateBusy();
+    try {
+      const changed = await changeLinkAccess(link, drop, access);
+      links = withChanged(links, changed);
+      editing = null;
+      draw();
+      showToast('Access changed');
+    } catch (err) {
+      failed(err, accessPicker);
+      if (err instanceof LinksHttpError && err.code === 'link-changed') {
+        // Changed on another device first: show it as it is now, to check and save again.
+        await refreshLinks();
+        await reload();
+        const now = links.find(other => sameLink(other, link));
+        if (now && editing && sameLink(editing, now)) openAccess(now);
+      }
+    } finally {
+      saving = false;
+      updateBusy();
+      refocus(saveButton);
+    }
   });
 
   // ─── a link's actions ───
@@ -356,6 +728,17 @@ export function showLinkSheet(drop: DropMeta, scopeId: string): void {
       case 'qr':
         await showQr(qrFor === code ? null : code);
         break;
+      case 'access': {
+        const link = links.find(other => other.code === code && String(other.createdAt) === button.dataset.created);
+        if (!link) return;
+        if (editing && sameLink(editing, link)) {
+          editing = null;
+          draw();
+        } else {
+          openAccess(link);
+        }
+        break;
+      }
       case 'revoke': {
         // The row's own link: a custom name revoked and made again is a different one.
         const link = links.find(other => other.code === code && String(other.createdAt) === button.dataset.created);
@@ -376,7 +759,7 @@ export function showLinkSheet(drop: DropMeta, scopeId: string): void {
   });
 
   window.addEventListener('online', onOnline);
-  window.addEventListener('offline', updateCreate);
+  window.addEventListener('offline', onOffline);
 
   /**
    * The mirror changed (a refresh landed, or another tab made or revoked a
@@ -394,6 +777,10 @@ export function showLinkSheet(drop: DropMeta, scopeId: string): void {
   const unsubscribeLinks = onLinksChange(() => void reload());
 
   void (async () => {
+    if (isFile && !(await ownsFiles(scopeId))) {
+      picker.hostOnly();
+      accessPicker.hostOnly();
+    }
     const seq = ++reloadSeq;
     const fresh = await linksForDrop(scopeId, drop.id);
     if (seq !== reloadSeq) return;

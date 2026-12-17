@@ -8,8 +8,8 @@
   incremental-consent flows in `src/services/auth.ts` after an explicit user
   action, never at sign-in, and never any other scope or credential:
   - delegated `Files.ReadWrite` (share tier), for shared chats and for a
-    Pro user sharing a file with a short link (OneDrive `createLink`, and
-    removing those permissions again);
+    Pro user sharing a file with a short link (OneDrive `createLink` and
+    `invite`, and removing those permissions again);
   - the `links` tier (`api://<CLIENT_ID>/links`), only after the user enters
     an upgrade code or turns Pro on in Settings.
 - The one server is the Milkbox Pro link service in `links-worker/`
@@ -26,6 +26,12 @@
   personal is logged (no tokens, emails, codes, account ids or IPs). Pages
   at `mb.direct` show text a link's owner wrote: escape all of it, never
   show who made a link, and keep their CSP to the Worker's own files.
+- People opening a private link sign in to a separate app registration,
+  "Milkbox Links" (`openid email`, no API permissions). The Worker checks
+  the ID token (signature, `iss`, `tid`, `aud`, `exp`, `nonce`, `state`),
+  keeps the address and account id only in a signed session cookie, stores
+  nothing about visitors, and shows nothing about a link to someone it
+  isn't shared with.
 - Treat everything parsed from OneDrive as untrusted input: shared-chat JSON
   is written by other members' clients. New remote-parsed shapes go through
   `src/services/validate-drop.ts`-style validators, and every HTML attribute

@@ -3,6 +3,10 @@
  * link: no name, no email. Styles and the one script are the Worker's own
  * files under /_/ (public/_/), so the CSP allows nothing else, except a file
  * page's image preview, which comes from OneDrive (see http.ts).
+ *
+ * A private link's pages carry no Open Graph tags: a link preview only ever
+ * sees its sign-in page, "Private link · Milkbox", and nothing about what
+ * it holds. A signed-in visitor sees which account they're using.
  */
 
 export function escapeHtml(value: string): string {
@@ -28,6 +32,17 @@ interface Shell {
   description?: string;
   /** Load the page script (Copy). */
   script?: boolean;
+}
+
+/** Who's looking at a private link, and the link, for the line that offers to sign out. */
+export interface SignedIn {
+  email: string | null;
+  code: string;
+}
+
+function signedInLine(who: SignedIn): string {
+  const as = who.email ? `Signed in as ${escapeHtml(who.email)}.` : 'Signed in.';
+  return `<p class="lp-note lp-account">${as} <a href="/auth/signout?next=/${escapeHtml(who.code)}">Sign out</a></p>`;
 }
 
 function shell({ title, body, description, script }: Shell): string {
@@ -75,6 +90,43 @@ export const NOT_FOUND_PAGE = message('Nothing here', ['There’s no link at thi
 export const GONE_PAGE = message('This link no longer exists', ['Whoever shared it has taken it down.']);
 export const EXPIRED_PAGE = message('This link has expired', ['Ask whoever shared it for a new one.']);
 export const DISABLED_PAGE = message('This link has been disabled', ['It broke mb.direct’s rules, so it no longer opens.']);
+
+/** What every private link shows before sign-in, and all a link preview ever sees of one. */
+export function gatePage(code: string): string {
+  return shell({
+    title: 'Private link · Milkbox',
+    description: 'Only the people it was shared with can open it.',
+    body: `<h1 class="lp-title">This link is private</h1>
+<p class="lp-message">Only the people it was shared with can open it. Sign in with the Microsoft account for the address it was shared with.</p>
+<div class="lp-actions"><a class="lp-button" href="/auth/start?next=/${escapeHtml(code)}">Sign in with Microsoft</a></div>
+<p class="lp-note">Microsoft will ask once whether Milkbox Links may see your email address. That’s all it’s used for.</p>`,
+  });
+}
+
+/** Signed in, but not as anyone the link names. Nothing about the link. */
+export function deniedPage(code: string, email: string | null): string {
+  const said = email
+    ? `You’re signed in as ${escapeHtml(email)}, and this link wasn’t shared with that account.`
+    : 'Your Microsoft account has no email address, so it can’t open links shared by address.';
+  return shell({
+    title: 'Private link · Milkbox',
+    body: `<h1 class="lp-title">This link wasn’t shared with you</h1>
+<p class="lp-message">${said}</p>
+<div class="lp-actions"><a class="lp-button" href="/auth/start?next=/${escapeHtml(code)}&amp;switch=1">Use another account</a></div>
+<p class="lp-note"><a href="/auth/signout?next=/${escapeHtml(code)}">Sign out</a></p>`,
+  });
+}
+
+/** Microsoft sent back an error, or the sign-in couldn't be matched to this browser's. */
+export function signInErrorPage(next: string): string {
+  const retry = next === '/' ? '' : `<div class="lp-actions"><a class="lp-button" href="/auth/start?next=${escapeHtml(next)}">Try again</a></div>`;
+  return shell({
+    title: 'Sign-in didn’t finish · mb.direct',
+    body: `<h1 class="lp-title">Microsoft couldn’t finish signing you in</h1>
+<p class="lp-message">${retry ? 'Try again. If another Microsoft sign-in window is open, close it first.' : 'Open the link you were given and sign in again.'}</p>
+${retry}`,
+  });
+}
 
 /** Text that can't be in a bare URL: space, quotes and angle brackets, which usually wrap one. */
 const BARE_URL = /https?:\/\/[^\s<>"']+/g;
@@ -177,47 +229,55 @@ export interface FileLink {
   size: number | null;
   mime: string | null;
   caption: string | null;
-  /** OneDrive's view link: its viewer has Download. */
+  /** OneDrive's view link (or, private, the file's own address, shared with each person named): its viewer has Download. */
   viewUrl: string;
-  /** OneDrive's embed link, for an image's preview. */
+  /** OneDrive's embed link, for an image's preview. Public links only. */
   embedUrl: string | null;
 }
 
 /**
- * A public file link: an image's preview, the file's name, type and size,
- * its caption, and Open in OneDrive. There's no Download button here: an
- * anonymous visitor can't download from OneDrive directly, only from its
+ * A file link: an image's preview (public only), the file's name, type and
+ * size, its caption, and Open in OneDrive. There's no Download button here:
+ * an anonymous visitor can't download from OneDrive directly, only from its
  * viewer. The preview retries once and then gives way to the tile below it.
+ * A private one goes to the file's own address, which OneDrive opens only
+ * for the people it was shared with, after its own sign-in.
  */
-export function filePage(file: FileLink): string {
+export function filePage(file: FileLink, signedIn: SignedIn | null = null): string {
   const what = [typeName(file.mime, file.name), file.size === null ? null : formatSize(file.size)].filter(Boolean).join(' · ');
   const caption = file.caption?.trim() ? file.caption : null;
   const preview = file.embedUrl
     ? `<figure class="lp-preview" data-preview><img src="${escapeHtml(file.embedUrl)}" alt="${escapeHtml(file.name)}" data-preview-src="${escapeHtml(file.embedUrl)}" referrerpolicy="no-referrer"></figure>\n`
     : '';
+  const note = signedIn
+    ? `<p class="lp-note">OneDrive asks you to sign in with the same account, then shows the file with a Download button.</p>
+${signedInLine(signedIn)}`
+    : '<p class="lp-note">OneDrive shows the file, with a Download button.</p>';
   return shell({
     title: clip(file.name, 80),
-    description: caption ? clip(caption.replace(/\s+/g, ' ').trim(), 200) : what,
+    ...(signedIn ? {} : { description: caption ? clip(caption.replace(/\s+/g, ' ').trim(), 200) : what }),
     script: Boolean(file.embedUrl),
     body: `${preview}<div class="lp-file">
 <span class="lp-file-icon">${FILE_ICON}</span>
 <div class="lp-file-main"><span class="lp-file-name">${escapeHtml(file.name)}</span><span class="lp-file-meta">${escapeHtml(what)}</span></div>
 </div>
 ${caption ? `<div class="lp-text lp-caption">${linkify(caption)}</div>\n` : ''}<div class="lp-actions"><a class="lp-button" href="${escapeHtml(file.viewUrl)}" rel="noopener noreferrer">Open in OneDrive</a></div>
-<p class="lp-note">OneDrive shows the file, with a Download button.</p>`,
+${note}`,
   });
 }
 
-/** A public text link: the text, whitespace kept, URLs linked, and Copy. */
-export function textPage(text: string): string {
+/** A text link: the text, whitespace kept, URLs linked, and Copy. */
+export function textPage(text: string, signedIn: SignedIn | null = null): string {
   const firstLine = text.split('\n').map(line => line.trim()).find(Boolean) ?? '';
   const title = clip(firstLine, 80) || 'A note shared with Milkbox';
   const description = clip(text.replace(/\s+/g, ' ').trim(), 200);
   return shell({
     title,
-    description,
+    ...(signedIn ? {} : { description }),
     script: true,
     body: `<div class="lp-text" id="lp-text">${linkify(text)}</div>
-<div class="lp-actions"><button class="lp-button" type="button" data-copy="lp-text" hidden>Copy</button></div>`,
+<div class="lp-actions"><button class="lp-button" type="button" data-copy="lp-text" hidden>Copy</button></div>${
+      signedIn ? `\n${signedInLine(signedIn)}` : ''
+    }`,
   });
 }

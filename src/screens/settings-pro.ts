@@ -29,7 +29,7 @@ import {
   type ProRecord,
 } from '../services/pro';
 import { escapeAttr, escapeHtml } from '../utils/storage';
-import { describeLinkError, linkActivity, revokePrompt } from './link-sheet';
+import { describeLinkError, linkActivity, linkAudience, revokePrompt } from './link-sheet';
 
 export const PRO_SECTIONS_HTML = `
         <section class="settings-section" data-pro-section>
@@ -46,13 +46,14 @@ export const PRO_ABOUT_HTML = `
           <p class="settings-hint" data-pro-about hidden>
             Pro is the exception: Milkbox’s link service at <span class="settings-mono">mb.direct</span>
             keeps your account id and name and, for each short link, the address it goes to, the text it
-            shows, or a file’s name, size and caption and the OneDrive sharing link it opens, with its
-            OneDrive ids until that sharing link is removed (the file itself stays in your OneDrive).
+            shows, or a file’s name, size and caption and the OneDrive address it opens, with the OneDrive
+            ids of its sharing until that’s removed (the file itself stays in your OneDrive), and the email
+            addresses of the people a private link names.
             Links keep working, even if you delete their drops or this folder, until you revoke them or
             delete them all in Settings › Pro; only a file link’s file can’t be opened once its drop is
             deleted. When you delete them all, the id stays only on the upgrade code you redeemed,
             because that’s what makes you Pro, and, for at most 30 days, on any file link’s OneDrive ids
-            whose sharing link this app hasn’t removed yet.
+            whose sharing this app hasn’t removed yet.
           </p>`;
 
 const EXPIRY_CHOICES: Array<{ days: number | null; label: string }> = [
@@ -113,7 +114,7 @@ function linkWhat(link: ShortLink): string {
 }
 
 function linkRowHtml(link: ShortLink): string {
-  const visibility = link.visibility === 'public' ? 'Public' : 'Private';
+  const visibility = link.visibility === 'public' ? 'Public' : linkAudience(link);
   return `
     <li class="settings-code-row" data-link-code="${escapeAttr(link.code)}">
       <div class="settings-code-main">
@@ -314,6 +315,7 @@ export function mountProSettings(panel: HTMLElement): ProSettingsApi {
               link.custom,
               link.kind,
               link.visibility,
+              link.allowedEmails.length,
               link.url,
               link.excerpt,
               link.opens,
