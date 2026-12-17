@@ -11,6 +11,7 @@ import { iconClose } from '../components/icons';
 import * as coordinator from '../services/sync-coordinator';
 import { encodeShareUrl } from '../services/chats';
 import { GraphHttpError } from '../services/graph';
+import { countLinksIn, endLinksIn } from '../services/link-lifecycle';
 
 export interface ModalHandle {
   el: HTMLElement;
@@ -221,7 +222,7 @@ export async function showInviteSheet(chatId: string): Promise<void> {
 
   modal.body.querySelector('[data-action="reset"]')!.addEventListener('click', async () => {
     const sure = confirm(
-      'Reset the invite link? New people won’t be able to use the old link, and members who joined with it may need the new one to keep access.',
+      'Reset the invite link? New people won’t be able to use the old link, and members who joined with it may need the new one to keep access. Public links to files from anyone who loses access stop working too.',
     );
     if (!sure) return;
     try {
@@ -272,6 +273,13 @@ export async function showManageSheet(
     </div>
   `);
 
+  /** What else leaving or deleting the chat does, for the question: the user's short links here end. */
+  const linksEnding = async () => {
+    const count = await countLinksIn(`chat:${chatId}`);
+    if (!count) return '';
+    return count === 1 ? ' Your short link to a drop here stops working.' : ` Your ${count} short links to drops here stop working.`;
+  };
+
   modal.body.addEventListener('click', async e => {
     const removeBtn = (e.target as HTMLElement).closest<HTMLElement>('[data-remove]');
     if (removeBtn) {
@@ -302,10 +310,13 @@ export async function showManageSheet(
       modal.close();
       showRenameChatSheet(chat);
     } else if (action === 'delete') {
-      if (!confirm(`Delete ${chat.name} for everyone? All drops and files in this chat will be permanently deleted from your OneDrive.`)) return;
+      const ending = await linksEnding();
+      if (!confirm(`Delete ${chat.name} for everyone? All drops and files in this chat will be permanently deleted from your OneDrive.${ending}`)) return;
       modal.close();
       try {
         await coordinator.deleteChatHosted(chatId);
+        // If this fails, they're found later, as links to a chat that's gone.
+        void endLinksIn(`chat:${chatId}`).catch(err => console.debug('[Links] Could not queue a deleted chat’s links:', err));
         showToast('Chat deleted');
         opts.onGoneFromList?.();
       } catch (err) {
@@ -313,9 +324,14 @@ export async function showManageSheet(
         showToast('Couldn’t delete the chat. Try again.', 'error');
       }
     } else if (action === 'leave') {
-      if (!confirm(`Leave ${chat.name}? You'll stop seeing it on your devices. To fully remove your access, ask the host to remove you.`)) return;
+      const ending = await linksEnding();
+      if (!confirm(`Leave ${chat.name}? You'll stop seeing it on your devices. To fully remove your access, ask the host to remove you.${ending}`)) return;
       modal.close();
       try {
+        // First: the OneDrive sharing behind them can only be removed from inside.
+        if (ending) showToast('Ending your short links…');
+        // Only this stay's: if the chat was joined again since, leaveChat says so.
+        await endLinksIn(`chat:${chatId}`, { generation: chat.generation });
         if (await coordinator.leaveChat(chatId, { generation: chat.generation })) {
           showToast(`You left ${chat.name}`);
           opts.onGoneFromList?.();

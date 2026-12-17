@@ -608,6 +608,18 @@
   opacity: 0.6;
 }
 
+.link-expiry {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+}
+
+.link-expiry .chat-field-input {
+  flex: 1;
+  min-width: 0;
+  cursor: pointer;
+}
+
 /* Who can open a link: anyone, or named people as chips. */
 .link-access {
   display: flex;

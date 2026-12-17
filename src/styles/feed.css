@@ -415,6 +415,7 @@
   min-height: 60px;
   resize: vertical;
 }
+input.drop-edit-input { min-height: 0; width: 100%; }
 .drop-edit-row { display: flex; justify-content: flex-end; gap: 8px; }
 .drop-edit-cancel { color: var(--ink-2); padding: 6px 10px; }
 .drop-edit-save {

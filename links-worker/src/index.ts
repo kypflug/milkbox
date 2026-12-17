@@ -11,12 +11,12 @@
  * personal: no tokens, emails, codes, account ids or IPs.
  */
 
-import { deleteMe, getMe, listCodes, mintCode, pruneRedeemAttempts, redeem, revokeCode } from './api';
+import { deleteMe, disableLink, getMe, listCodes, mintCode, pruneRedeemAttempts, redeem, revokeCode } from './api';
 import { bareHost, isOpenDomain, isServiceHost } from './domains';
 import { corsHeaders, errorJson, HttpError, noContent, page, redirect, text, withHeaders } from './http';
 import { bearer, verifyCreatorToken } from './jwt';
 import {
-  changeAccess,
+  changeLink,
   checkNameAvailable,
   confirmReleases,
   createLink,
@@ -75,7 +75,7 @@ async function route(request: Request, env: Env, path: string): Promise<Response
   const link = /^\/api\/links\/([^/]+)$/.exec(path);
   if (link?.[1]) {
     if (method === 'DELETE') return deleteLink(env, creator, link[1], request);
-    if (method === 'PATCH') return changeAccess(request, env, creator, link[1]);
+    if (method === 'PATCH') return changeLink(request, env, creator, link[1]);
     throw new HttpError(405, 'method-not-allowed');
   }
   const name = /^\/api\/names\/([^/]+)$/.exec(path);
@@ -90,7 +90,12 @@ async function route(request: Request, env: Env, path: string): Promise<Response
   }
   const revoke = /^\/api\/admin\/codes\/([^/]+)\/revoke$/.exec(path);
   if (revoke?.[1]) {
-    if (method === 'POST') return revokeCode(env, creator, revoke[1]);
+    if (method === 'POST') return revokeCode(request, env, creator, revoke[1]);
+    throw new HttpError(405, 'method-not-allowed');
+  }
+  const disable = /^\/api\/admin\/links\/([^/]+)\/disable$/.exec(path);
+  if (disable?.[1]) {
+    if (method === 'POST') return disableLink(request, env, creator, disable[1]);
     throw new HttpError(405, 'method-not-allowed');
   }
   throw new HttpError(404, 'not-found');

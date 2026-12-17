@@ -220,9 +220,56 @@ export async function listCodes(before?: string): Promise<CodePage> {
   return { codes: value.codes.map(validateUpgradeCode), next: next ?? null };
 }
 
+/** Revoke a code: whoever redeemed it stops being Pro, and their links keep opening. */
 export async function revokeCode(id: string): Promise<void> {
   if (!CODE_ID.test(id)) throw new LinksShapeError('Not a code id');
   await linksFetch(`/api/admin/codes/${id}/revoke`, { method: 'POST' });
+}
+
+/** The most a reason for a takedown can say. */
+export const MAX_REASON = 200;
+
+function disabledCount(value: unknown): number {
+  if (!isRecord(value)) fail('takedown');
+  const { disabled } = value;
+  if (typeof disabled !== 'number' || !Number.isSafeInteger(disabled) || disabled < 0) fail('takedown');
+  return disabled;
+}
+
+/** Revoke a code (if it isn't already) and disable every link its redeemer has, and their domain → how many links. */
+export async function revokeCodeAndLinks(id: string, reason: string | null): Promise<number> {
+  if (!CODE_ID.test(id)) throw new LinksShapeError('Not a code id');
+  const body = { disableLinks: true, ...(reason ? { reason } : {}) };
+  return disabledCount(await linksFetch(`/api/admin/codes/${id}/revoke`, { method: 'POST', body }));
+}
+
+/** A link as someone reports it: its code, and the personal domain it was on, if it was on one. */
+export interface LinkAddress {
+  code: string;
+  host: string | null;
+}
+
+/** From a whole address, one without its scheme, or just the code; null if it's none of those. */
+export function parseLinkAddress(input: string): LinkAddress | null {
+  const typed = input.trim();
+  if (LINK_CODE.test(typed.toLowerCase())) return { code: typed.toLowerCase(), host: null };
+  let url: URL;
+  try {
+    url = new URL(/^https?:\/\//i.test(typed) ? typed : `https://${typed}`);
+  } catch {
+    return null;
+  }
+  const code = url.pathname.replace(/^\/|\/$/g, '').toLowerCase();
+  if (!LINK_CODE.test(code)) return null;
+  const host = url.hostname.replace(/\.$/, '');
+  return { code, host: host === 'mb.direct' || host === new URL(LINKS_ORIGIN).hostname ? null : host };
+}
+
+/** Take down a link, or with `all` every link its owner has and their domain → how many it disabled. */
+export async function disableShortLink({ code, host }: LinkAddress, reason: string, all: boolean): Promise<number> {
+  if (!LINK_CODE.test(code)) throw new LinksShapeError('Not a link code');
+  const body = { reason, all, ...(host ? { host } : {}) };
+  return disabledCount(await linksFetch(`/api/admin/links/${code}/disable`, { method: 'POST', body }));
 }
 
 // ─── short links ───
@@ -286,7 +333,6 @@ export interface ShortLink {
   /** Approximate: link-preview bots are left out where they're recognised. */
   opens: number;
   lastOpenedAt: number | null;
-  frozenAt: number | null;
   disabledAt: number | null;
   disabledReason: string | null;
   /** File links: the file. */
@@ -340,7 +386,6 @@ export function validateShortLink(value: unknown): ShortLink {
     expiresAt: optionalTimestamp(value.expiresAt, 'link'),
     opens,
     lastOpenedAt: optionalTimestamp(value.lastOpenedAt, 'link'),
-    frozenAt: optionalTimestamp(value.frozenAt, 'link'),
     disabledAt: optionalTimestamp(value.disabledAt, 'link'),
     disabledReason: optionalText(value.disabledReason, 500, 'link'),
     file: kind === 'file' ? validateLinkFile(value.file) : null,
@@ -426,6 +471,8 @@ export type NewShortLink = {
   /** The account's own active domain, for a link that opens there too; none for mb.direct only. */
   host?: string;
   access: LinkAccess;
+  /** When it stops working; null for never. */
+  expiresAt: number | null;
 } & (
   | { kind: 'url'; url: string }
   | { kind: 'text'; text: string }
@@ -442,6 +489,7 @@ export async function createShortLink(input: NewShortLink): Promise<ShortLink> {
     scopeId: input.scopeId,
     ...(input.name ? { name: input.name } : {}),
     ...(input.host ? { host: input.host } : {}),
+    ...(input.expiresAt !== null ? { expiresAt: input.expiresAt } : {}),
     ...(input.kind === 'url'
       ? { url: input.url }
       : input.kind === 'text'
@@ -542,30 +590,47 @@ export async function deleteShortLink(link: Pick<ShortLink, 'code' | 'createdAt'
   return validateReleases(value, 'revoke');
 }
 
+/** What to change about a link; what's left out stays as it is. */
+export interface LinkChange {
+  access?: LinkAccess;
+  /**
+   * With `access` on a file link: every permission it's to use from now on,
+   * under a new attempt id (for a report to cancel, as with a create).
+   */
+  file?: { share: LinkFileShare; attemptId: string };
+  /** A URL link's address. */
+  url?: string;
+  /** A text link's text. */
+  text?: string;
+  /** null for never. */
+  expiresAt?: number | null;
+}
+
 /**
- * Change who can open a link → the link as it is now, and the account's
- * releases. `updatedAt` pins what this device last saw: changed since (on
- * another device), it's `409 link-changed`. A file link sends every
- * permission it's to use from now on, under a new attempt id (for a report
- * to cancel, as with a create); its old ones join the releases unless
- * another link uses them, for the caller to remove.
+ * Change a link → the link as it is now, and the account's releases.
+ * `updatedAt` pins what this device last saw: changed since (on another
+ * device), it's `409 link-changed`. A file link's old permissions join the
+ * releases unless another link uses them, for the caller to remove.
  */
-export async function changeShortLinkAccess(
+export async function changeShortLink(
   link: Pick<ShortLink, 'code' | 'createdAt' | 'updatedAt'>,
-  access: LinkAccess,
-  file?: { share: LinkFileShare; attemptId: string },
+  change: LinkChange,
 ): Promise<{ link: ShortLink; release: ReleasedPermission[] }> {
   if (!LINK_CODE.test(link.code)) throw new LinksShapeError('Not a link code');
   if (!Number.isSafeInteger(link.createdAt) || link.createdAt < 0) throw new LinksShapeError('Not a link time');
+  const { access, file, url, text, expiresAt } = change;
   const body: Json = {
-    visibility: access.visibility,
-    ...(access.visibility === 'private' ? { allowedEmails: access.emails } : {}),
     updatedAt: link.updatedAt,
+    ...(access ? { visibility: access.visibility } : {}),
+    ...(access?.visibility === 'private' ? { allowedEmails: access.emails } : {}),
     ...(file ? { file: { ...file.share }, attemptId: file.attemptId } : {}),
+    ...(url !== undefined ? { url } : {}),
+    ...(text !== undefined ? { text } : {}),
+    ...(expiresAt !== undefined ? { expiresAt } : {}),
   };
   const value = await linksFetch(`/api/links/${link.code}?created=${link.createdAt}`, { method: 'PATCH', body });
-  if (!isRecord(value)) fail('access change');
-  return { link: validateShortLink(value.link), release: validateReleases(value, 'access change') };
+  if (!isRecord(value)) fail('change');
+  return { link: validateShortLink(value.link), release: validateReleases(value, 'change') };
 }
 
 export type NameUnavailable = 'malformed' | 'reserved' | 'taken' | 'held';

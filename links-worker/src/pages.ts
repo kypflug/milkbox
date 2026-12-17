@@ -101,7 +101,7 @@ export function notFoundPage(site: string): string {
 }
 
 export function gonePage(site: string): string {
-  return message(site, 'This link no longer exists', ['Whoever shared it has taken it down.']);
+  return message(site, 'This link no longer exists', ['Whoever shared it has taken it down, or it expired.']);
 }
 
 export function expiredPage(site: string): string {

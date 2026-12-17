@@ -8,7 +8,7 @@ export interface DropCardPresentation {
   side: 'sent' | 'received';
   /** Meta-line label: device label (private feed) or author name (chat). */
   attributionLabel: string;
-  /** Own text drop, not pending. */
+  /** Own drop: its text or address can be edited, once it's sent. */
   canEdit: boolean;
   /** Own drop — or the viewer hosts the chat (soft-enforced moderation). */
   canDelete: boolean;
@@ -58,7 +58,7 @@ function actionsRow(record: DropRecord, presentation: DropCardPresentation): str
   if (presentation.canLink) {
     buttons.push(`<button class="drop-action" data-action="short-link" title="Short link">${iconLink()}</button>`);
   }
-  if (presentation.canEdit && meta.kind === 'text' && !state) {
+  if (presentation.canEdit && (meta.kind === 'text' || meta.kind === 'link') && !state) {
     buttons.push(`<button class="drop-action" data-action="edit" title="Edit">${iconEdit()}</button>`);
   }
   if (presentation.canDelete) {

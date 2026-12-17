@@ -2,9 +2,10 @@
 
 Status: in progress. Decisions taken 2026-12-14. All five spikes ran on
 2026-12-14 and 2026-12-15, and their results are folded in below (summary in
-"Spikes"). Phase 1 (upgrade codes) and phase 2 (public URL and text links)
-shipped on 2026-12-15; phase 3 (public file links) is built (see
-"Implementation phases"). A Pro user's own domain for their links has its own
+"Spikes"). Phases 1 to 4 (upgrade codes; public URL and text links; public
+file links; private links) have shipped. Phase 5 (lifecycle) was built on
+2026-12-17 and isn't deployed yet (see "Implementation phases"). A Pro user's
+own domain for their links has its own
 spec, [CUSTOM_DOMAINS_SPEC.md](CUSTOM_DOMAINS_SPEC.md).
 
 ## Summary
@@ -70,7 +71,7 @@ codes, and for files it just passes the visitor on to OneDrive.
    ├─ /<code>         resolve: 302 to a URL, or render the text/file landing page
    ├─ /auth/*         visitor sign-in for private links (id_token, form_post)
    ├─ D1  DB          accounts, upgrade_codes, links
-   └─ Cron (daily)    expire links
+   └─ Cron (daily)    retire expired links
                               visitor ──► landing page ──► OneDrive viewer / download
 ```
 
@@ -223,12 +224,15 @@ unlocks one thing: creating and managing short links.
   can't reset it; a daily cron prunes expired ones), and 10 per minute per
   IP (the Workers rate-limiting binding, which stores nothing).
 
-**When pro ends**, existing links keep resolving but are frozen
-(`frozen_at`). The owner can revoke them but can't edit them or make new
-ones, and Milkbox shows "Pro ended: your N links still work" in Settings ›
-Pro. Recipients aren't affected. When a code is revoked because of abuse,
-the admin can also tick "Disable all their links", which sets `disabled_at`
-on every link that account owns.
+**When pro ends**, existing links keep resolving but are frozen: the owner
+can revoke them but can't edit them or make new ones, and Settings › Pro says
+"Your N links still work" and what can't be done. Recipients aren't affected.
+Frozen isn't stored. It's what any link of an account that isn't Pro is, so
+the Worker checks for Pro on each change, and a new code unfreezes the links
+with nothing to undo. When a code is revoked because of abuse, the admin can
+also tick "Disable all its links too", which sets `disabled_at` on every link
+that account owns, and disables its domain. The same can be done later, from
+the revoked code's row.
 
 ## Link kinds and what visitors see
 
@@ -284,8 +288,9 @@ Details:
     OneDrive's "removed" page.
 - **Shared permissions.** Because OneDrive keeps one anonymous view link and
   one embed link per file:
-  - Revoking, deleting or expiring a short link removes a OneDrive
-    permission only when no other live short link of the owner uses it.
+  - Revoking, deleting or expiring a short link, or changing who can open
+    it, removes a OneDrive permission only when no other live short link of
+    the owner uses it.
     The Worker keeps a row per permission (`od_permissions`). In the same
     transaction as the revoke, it marks the ones no other live link lists
     as released. They stay on the account's list of releases until the
@@ -455,7 +460,7 @@ CREATE TABLE links (
   updated_at      INTEGER NOT NULL,
   opens           INTEGER NOT NULL DEFAULT 0,
   last_opened_at  INTEGER,
-  frozen_at       INTEGER,          -- pro ended
+  frozen_at       INTEGER,          -- unused: frozen is worked out from Pro
   disabled_at     INTEGER,          -- admin takedown
   disabled_reason TEXT,
   write_id        TEXT,             -- from migration 0004: the create or change that last wrote it
@@ -464,6 +469,7 @@ CREATE TABLE links (
 CREATE INDEX links_by_owner ON links(owner, created_at);
 CREATE INDEX links_by_drop  ON links(owner, drop_id);
 CREATE INDEX links_by_item  ON links(owner, od_item_id);  -- shared permissions
+CREATE INDEX links_by_expiry ON links(expires_at) WHERE expires_at IS NOT NULL;  -- from migration 0006
 
 CREATE TABLE retired_codes (
   code            TEXT PRIMARY KEY,
@@ -505,7 +511,7 @@ CREATE TABLE link_attempts (
 );
 ```
 
-A create or a change of access is one transaction: the write to `links`, then
+A create or a change is one transaction: the write to `links`, then
 its permissions, releases and attempt. Those later statements check that the
 link carries this write's own random `write_id`, so a write that was refused
 changes nothing. A timestamp can't tell them apart: two changes can land in
@@ -525,10 +531,10 @@ Milkbox API: JSON, CORS allowing only `https://milkbox.stuntcamp.app` and
 | --- | --- |
 | `GET /api/me` | `{ pro, source: 'allowlist'\|'code'\|'admin'\|null, admin, code?: { last4, redeemedAt }, proEndedAt?, domain?: { host, state } }`. Read-only: checking from another device never re-creates an erased account. The account row is written on a successful redeem or a mint (and, from phase 2, a link). |
 | `POST /api/redeem` `{ code }` | Bind the code to the caller → the same body as `/api/me`. Errors: `invalid-code` (400 malformed, 404 unknown or revoked), `code-used` (409), `code-expired` (410), `already-pro` (409, code not spent), `rate-limited` (429). |
-| `GET /api/links[?before=<cursor>]` | The caller's links, newest first, 500 a page → `{ links, next }`; the cursor is `<createdAt>.<code>`. Every field except `od_*`, with `host` only while that domain works, with the text cut to a 200-character `excerpt` (the client has the drop). The first page also has `pendingReleases`, how many permissions are on the list of releases. Pro or not, so a frozen link can still be seen and revoked. |
+| `GET /api/links[?before=<cursor>]` | The caller's links, newest first, 500 a page → `{ links, next }`; the cursor is `<createdAt>.<code>`. Every field except `od_*`, with `host` only while that domain works, with the text cut to a 200-character `excerpt` (the client has the drop). The first page also has `pendingReleases`, how many permissions are on the list of releases; asking for it first retires the caller's expired links, so they aren't in it. Pro or not, so a frozen link can still be seen and revoked. |
 | `GET /api/names/:name` | `{ available, reason? }` for a custom name: taken, reserved, held, or malformed. Pro only, 60 a minute per account. |
-| `POST /api/links` | Create. Body: `kind, visibility, dropId, scopeId, name?, url \| text \| file{ name, size, mime, driveId?, itemId, viewUrl, embedUrl?, permissions: [{ permissionId, kind, created }] }, attemptId (file), allowedEmails?, expiresAt?, host?`, with a file's caption as `text` → `201` with the link as `GET /api/links` describes it. The client builds the address from the code and the link's `host`, or without one its own idea of the service's origin, so local development links point at `wrangler dev`. `host` is the caller's own active domain, or `409 domain-inactive`. Pro only. A taken `name` is a `409` (`name-taken`, or `name-held` within someone else's 30 days). Private: `allowedEmails` is 1–25 addresses, lower-cased, no repeats (`400 bad-emails`); a private file link's permissions are one `invite` per address, `{ permissionId, kind: 'invite', email, created }`, with no embed URL. |
-| `PATCH /api/links/:code?created=<createdAt>` | Change who can open it: `{ visibility, allowedEmails?, updatedAt, attemptId? , file? }` → `{ link, release }`. `updatedAt` is the link as the client last saw it; a different one is `409 link-changed` (another device changed it) and nothing changes. A file link sends `file` as for a create (every permission it's to use from now on) and an `attemptId`; its old permissions that no live link uses join the list of releases in the same transaction, and `release` is that list. Owner + Pro, not frozen (`403 link-frozen`) or disabled (`409 link-disabled`); counts toward the daily creates. Editing text, URL, caption and expiry comes in phase 5. |
+| `POST /api/links` | Create. Body: `kind, visibility, dropId, scopeId, name?, url \| text \| file{ name, size, mime, driveId?, itemId, viewUrl, embedUrl?, permissions: [{ permissionId, kind, created }] }, attemptId (file), allowedEmails?, expiresAt?, host?`, with a file's caption as `text` → `201` with the link as `GET /api/links` describes it. The client builds the address from the code and the link's `host`, or without one its own idea of the service's origin, so local development links point at `wrangler dev`. `host` is the caller's own active domain, or `409 domain-inactive`. Pro only. A taken `name` is a `409` (`name-taken`, or `name-held` within someone else's 30 days). `expiresAt` is a time after now, at most 366 days off (`400 bad-expiry`); left out or null, the link never expires. Private: `allowedEmails` is 1–25 addresses, lower-cased, no repeats (`400 bad-emails`); a private file link's permissions are one `invite` per address, `{ permissionId, kind: 'invite', email, created }`, with no embed URL. |
+| `PATCH /api/links/:code?created=<createdAt>` | Change it: `{ updatedAt, visibility?, allowedEmails?, file?, attemptId?, url?, text?, expiresAt? }` → `{ link, release }`. What's left out stays; nothing to change is `400 no-change`. `updatedAt` is the link as the client last saw it; a different one is `409 link-changed` (another device changed it) and nothing changes. `url` is only for a URL link and `text` only for a text one (`400 bad-url`, `bad-text`), checked as for a create; `expiresAt: null` means never. To change who can open it, a file link sends `file` as for a create (every permission it's to use from now on) and an `attemptId`; its old permissions that no live link uses join the list of releases in the same transaction, and `release` is that list. Owner + Pro (otherwise it's frozen: `403 link-frozen`), and not disabled (`409 link-disabled`) or expired (`409 link-expired`: an expired link can't be revived); counts toward the daily creates. |
 | `DELETE /api/links/:code[?created=<createdAt>]&release=1` | Delete. Owner, always allowed. Returns `{ release: [{ scopeId, driveId, itemId, permissionId }] }`: the account's list of releases, with this link's permissions on it unless another live link of the owner uses them or they were adopted, for the client to delete. A retry gets the list again. Without `release=1` (a client from before phase 3, which would drop the list), a file link answers `409 update-app` and stays. `created` pins the link: an owner can revoke a custom name and make it again, and a revoke aimed at the old link leaves the new one alone (the old one counts as already revoked). |
 | `GET /api/releases` | `{ release }`: the account's list of releases, oldest first, 100 at a time (every answer that carries the list does the same); the client confirms a page and asks again. |
 | `POST /api/releases/done` `{ release: [{ itemId, permissionId }] }` | The client deleted these from OneDrive (or found them gone): off the list. One a new link has taken back meanwhile stays. |
@@ -536,9 +542,8 @@ Milkbox API: JSON, CORS allowing only `https://milkbox.stuntcamp.app` and
 | `DELETE /api/me?release=1` | Erase the caller: every link (retired, not reissued), their own domain and the account row. A redeemed code stays bound, so erasing data doesn't end pro. Every permission Milkbox made for the account's links is released, not forgotten, so an erase whose answer is lost loses nothing; adopted ones are forgotten. Returns `{ release }`, for the client to delete and confirm as after a revoke. The cron deletes an erased account's rows 30 days on. Without `release=1`, an account with any permission Milkbox made gets `409 update-app` and nothing is erased; the check is in the erase's transaction. |
 | `POST /api/admin/codes` | Mint `{ label?, expiresAt? }` → `{ id, code, label, expiresAt }` (plaintext only here). `expiresAt` defaults to 30 days, `null` means never, at most a year. |
 | `GET /api/admin/codes[?before=<id>]` | Newest first, 100 a page, with status and redeemer name → `{ codes, next }`; `next` is the cursor for the page after, or null. Settings › Admin shows "Show older codes" while there's one. |
-| `POST /api/admin/codes/:id/revoke` | Revoke `{ disableLinks? }`; freezes the redeemer's links, or disables them all. |
-| `POST /api/admin/links/:code/disable` | Takedown `{ reason }`. |
-| `POST /api/admin/accounts/:oid/disable-links` | Takedown of every link the account owns `{ reason }`. |
+| `POST /api/admin/codes/:id/revoke` | Revoke, which freezes the redeemer's links. With `{ disableLinks: true, reason? }` it disables them all instead, and their domain → `{ disabled }`, how many links. Works on a code already revoked. |
+| `POST /api/admin/links/:code/disable` | Takedown: `{ reason, host?, all? }` → `{ disabled }`. `reason` (at most 200 characters) is required and shown to the owner. `host` is the personal domain in the reported address: the link must be one made for it (`404` if not). `all` takes down every link its owner has, and their domain. It's reached from a link because that's what gets reported, so the admin never needs or sees an account id. |
 
 Public: `GET /<code>`, `GET /auth/start`, `POST /auth/callback`,
 `GET /auth/signout`, `GET /` (a one-line page linking to Milkbox),
@@ -577,10 +582,10 @@ link. Creates are capped at 200 per account per day.
     /items/{id}/permissions/{pid}` for each permission in the response's
     `release` list, and no others (see "Shared permissions"), then `POST
     /api/releases/done` for those that went.
-  - **Change access** (public or private, and who): a URL or text link is
-    one `PATCH`. A file link makes every permission the new access needs,
+  - **Change** (who can open it, and the expiry): a URL or text link, or any
+    link's expiry alone, is one `PATCH`. A file link makes every permission the new access needs,
     under a new attempt (the same ids come back for ones it keeps), and
-    sends them with the `PATCH`. In the same transaction the old ones no
+    sends them with the `PATCH`. Nothing at OneDrive changes for an expiry. In the same transaction the old ones no
     live link uses join the list of releases, which the client deletes and
     confirms as after a revoke.
   - A mirror of `GET /api/links` in IndexedDB settings (`milkbox:links`,
@@ -588,21 +593,43 @@ link. Creates are capped at 200 per account per day.
     refreshes whenever the Pro record does: launch, focus and opening
     Settings.
 - `src/services/link-outbox.ts` (new), modelled on `registry-outbox.ts`:
-  durable follow-ups that must not be lost to a reload or a dropped
-  connection, such as "delete links for drop X" after a drop delete,
-  "patch link text" after an edit, and "delete OneDrive permission" when a
-  revoke's Graph half failed.
-- `src/services/sync-coordinator.ts`: when the user deletes a drop that has
-  links, queue the link deletes right away. **A deletion a sync pass
-  brings** (the drop deleted on another device, in OneDrive on the web, or
-  by a chat host) does the same, so a drop gone from OneDrive never leaves a
-  live link behind. When the user's own edit to a linked drop lands, queue
-  the patch. Edits brought by sync passes don't patch, so another member's
-  edit never rewrites your link.
+  the follow-ups that must not be lost to a reload or a dropped connection:
+  "give this drop's links what the user's edit says", "take the anyone links
+  off the files of whoever this removal, or this reset of the invite link,
+  cut off", and "end the links I had in this chat". Each is stored before, or
+  in the same transaction as, what makes it owed: an edit's with the edit, a
+  removal's or a reset's before the grant or link is deleted, a leave's
+  before the chat goes.
+- `src/services/link-lifecycle.ts` (new): keeps links in step with their
+  drops, once things settle after a sync, a chat change or a links refresh,
+  in one tab at a time.
+  - **Edits.** The user's own edit waits until it's in OneDrive, then its
+    links are changed to match, going by a list from `mb.direct` newer than
+    the edit, so that none made on another device is missed. A link changed
+    elsewhere meanwhile (`409 link-changed`) has the edit start over from
+    what OneDrive holds. If OneDrive holds something else by then (the
+    edit was refused, or the drop edited again since), it's dropped. Edits
+    brought by sync passes never change a link, so another member's edit
+    can't rewrite yours.
+  - **Deletions** aren't queued. The links `mb.direct` lists are compared
+    with the drops on the device. A link whose drop is missing is revoked
+    once OneDrive says the drop isn't there (`404`; any other failure leaves
+    the link alone), and in a chat only if the chat itself still answers.
+    For a link under ten minutes old, the device must also have held the drop
+    itself, since OneDrive can say "not there" of something just made. This
+    catches a drop deleted anywhere, at any time, and a revoke that failed is
+    simply tried again.
+  - **The whole folder.** If `Apps/Milkbox` was made after the link, the
+    folder was deleted whole since, and the link stays.
+  - **A chat the device doesn't have** counts as gone only if the account
+    neither hosts it nor has it on its list of joined chats, and the link is
+    over a day old (the chat may have just been joined elsewhere).
 
 **UI**
 
-- **Drop card:** a "Link" action on drops you wrote, and a small link badge
+- **Drop card:** Edit on link drops as well as text drops, for everyone, so a
+  link drop's address can change (its title goes, having come with the old
+  address); a "Link" action on drops you wrote, and a small link badge
   on drops with a live link. Both are for pro users only; non-pro users see
   nothing of the feature on cards. Every drop in the private feed is yours,
   whichever device sent it; in a chat, only those this account sent.
@@ -611,13 +638,14 @@ link. Creates are capped at 200 per account per day.
   against `/api/names` as you type, with the guessability note when public),
   expiry (never · 1 day · 7 days · 30 days), Create. Afterwards it shows the short URL with Copy, a QR code (the
   `qrcode` dependency already exists) and native Share, plus the open count,
-  last opened, Change access and Revoke. Creating a link needs a connection,
+  last opened, expiry, Edit (who can open it, and the expiry) and Revoke.
+  Creating a link needs a connection,
   and the sheet says so when offline; nothing is queued.
 - **Settings › Pro** (shown to everyone, since it's where codes are
   entered): status ("Pro · code …4HWD since 14 Dec", "Pro · allowlisted",
   "Pro ended"), an "Enter an upgrade code" field with "Already have Pro?
   Turn it on" beneath it, and, for anyone who has links, "Your links"
-  (every link with kind, visibility, opens, Revoke) and "Delete all my
+  (every link with kind, visibility, opens, expiry, Revoke) and "Delete all my
   links", which revokes each one and then calls `DELETE /api/me`. Until an
   account has links (all of phase 1), the same place holds "Delete my data
   at mb.direct", which calls `DELETE /api/me`. Drawing the section makes no
@@ -626,8 +654,10 @@ link. Creates are capped at 200 per account per day.
   status, as launch and focus do.
 - **Settings › Admin** (admins only): Mint a code (label, expiry) → the code
   with Copy/Share; a code list (unredeemed · redeemed by *name* · revoked ·
-  expired) with Revoke and a "Disable all their links" option; "Disable a
-  link" by code or URL, with a reason.
+  expired) with Revoke and, for one that was redeemed, a "Disable all its
+  links too" option, also once it's revoked; "Disable a link" by code or
+  address, on `mb.direct` or a personal domain, with a reason, and optionally
+  everything else its owner has.
 
 **Scope of v1:** links for drops you wrote, in the private feed or in any
 chat. File links in chats work only where you're the host, since the file is
@@ -644,16 +674,27 @@ on a file needs the file to be in your own OneDrive.
 
 | Event | What happens |
 | --- | --- |
-| Drop edited (text, URL, caption) | Link patched from the device that made the edit. |
-| Drop deleted | Links deleted, however the drop went: in Milkbox, on another device, in OneDrive on the web, or by a chat host (the next sync pass on any of the owner's devices notices). The file folder's deletion takes its OneDrive permissions with it, so it's also a hard revoke of any OneDrive URL a visitor kept. |
-| Whole `Apps/Milkbox` folder deleted | Milkbox can't tell this apart from a reset, so links survive it. Settings › About says so, and "Delete all my links" is the way to erase them. |
+| Drop edited (text, URL) | Link changed from the device that made the edit, once the edit is in OneDrive. That device needs Pro turned on: one that never turned it on makes no request to `mb.direct`, so the link keeps what it had until the next edit from one that did. An address the Worker refuses (a short link, say) leaves the link on the old one, and Milkbox says so. Captions can't be edited in Milkbox, so a file link's doesn't change. |
+| Drop deleted | Links deleted, however the drop went: in Milkbox, on another device, in OneDrive on the web, or by a chat host (the next sync pass on any of the owner's devices with Pro turned on notices). The delete's toast says so, and Undo keeps the link. The file folder's deletion takes its OneDrive permissions with it, so it's also a hard revoke of any OneDrive URL a visitor kept. |
+| Whole `Apps/Milkbox` folder deleted | Milkbox can't tell this apart from a reset, so links survive it: the new folder is younger than they are. Settings › About says so, and "Delete all my links" is the way to erase them. |
 | Link revoked | Worker row deleted and the OneDrive permissions it alone used removed, so the short link and, unless another of the owner's links shares it, the OneDrive URL stop working. The code moves to `retired_codes`. |
-| Link expires | The Worker refuses it from `expires_at` on (page: "This link has expired"); the daily cron marks it. The owner's client, on its next refresh, deletes expired links like a revoke, which releases their OneDrive permissions; from then on the code answers `410`. OneDrive's own expiry isn't used, because one OneDrive permission can serve several short links (S2). |
-| Pro ends | Links frozen (see above), or all disabled if the admin chose that when revoking. |
-| Admin takedown | `disabled_at` set; the page says "This link has been disabled". The owner sees it in Your links. |
-| Chat left | Your links to that chat's drops are deleted by the same path as a drop delete, and a guest's client releases their OneDrive permissions **before** giving up access, since afterwards it can't. |
-| Guest removed by the host | The guest can no longer reach those files, so the host's client, when it removes a member, also deletes the anonymous `view` and `embed` permissions on that member's file drops (it knows their author). The guest's client deletes the Worker rows when it next finds the chat gone. |
+| Link expires | The Worker refuses it from `expires_at` on (page: "This link has expired"). It's then retired exactly as by a revoke, by the owner's next refresh or the daily cron, whichever is first; its OneDrive permissions join the list of releases for the owner's client to remove, and the code answers `410`. The Worker does this, not the client, so a device with a wrong clock can't end a link early. OneDrive's own expiry isn't used, because one OneDrive permission can serve several short links (S2). |
+| Pro ends | Links frozen (see above), or all disabled if the admin chose that. They still end with their drops. |
+| Admin takedown | `disabled_at` set; the page says "This link has been disabled". The owner sees it, with the reason, in Your links, and can still revoke it. There's no undo in Milkbox: "Undoing a takedown", below. |
+| Chat left | The question says your links there will stop working. They're revoked, and a guest's client removes their OneDrive permissions, **before** giving up access, since afterwards it can't. Leaving doesn't wait more than 20 seconds for that, or fail with it: which links are owed is stored first, so the rest end later, even if the chat is joined again before then. Those are the links this device knew of when it left. It's only ever the stay the question was asked about: if another tab left and joined again meanwhile, nothing is revoked. |
+| Guest removed by the host | The guest can no longer reach those files, so the host's client, when it removes a member, also deletes the anonymous `view` and `embed` permissions on that member's file drops (it knows their author), whoever made them. It finds those drops in OneDrive as well as on the device, since the member may have sent one after the last sync. If the app closes before hearing whether the member was removed, it asks OneDrive whether they still have their grant, and does this only if they don't. It leaves invites, and what a file inherits from the chat. This needs no Pro. The guest's client deletes the Worker rows when it next finds the chat gone. |
+| Invite link reset by the host | That's how a member is removed when OneDrive has no grant for them alone. The host's client asks OneDrive who can still open the chat, and does the same as for a removal to the file drops of everyone else. Members with a grant of their own, and any who have joined with the new link by then, keep theirs. Someone who joins again later may have to make a file's link again: its `mb.direct` address can outlive the sharing behind it. The question before the reset says that these links stop. |
 | Chat deleted | The folder's deletion takes every OneDrive permission inside it with it; the Worker rows go as for a drop delete. |
+
+**Undoing a takedown** is done by hand, in D1 (with the setup token; see
+"Deployment and operations"), from `links-worker/`:
+
+```
+npx wrangler d1 execute milkbox-links --remote --command "UPDATE links SET disabled_at = NULL, disabled_reason = NULL WHERE code = '<code>'"
+```
+
+For everything an account had, use `WHERE owner = (SELECT owner FROM links
+WHERE code = '<code>')`, and the same on its `domains` row.
 
 ## Abuse and safety
 
@@ -745,6 +786,10 @@ the About line and the review rules say the service keeps an account's own
 domain, and that a link on one points back to its owner, who chose it;
 `SECURITY.md` takes abuse reports for links there; and the README's
 deployment steps say how such a domain reaches the Worker.
+
+**Done in phase 5:** the README and the About line say a link follows its
+drop and can expire, and that deleting the folder doesn't end links; the
+review rules say which edits and deletions may change a link.
 
 ## Public repository
 
@@ -861,8 +906,7 @@ Tokens were decoded in the page, and only their claims were recorded.
    Shippable on its own: codes work, nothing to link yet.
 2. **URL and text links, public.** Create/list/revoke, resolve, custom
    names and `retired_codes`, text landing page, link sheet, card action and
-   badge, Your links, open counts. Built: until phase 5, a link keeps the
-   copy it was made with until it's revoked, and there's no admin takedown.
+   badge, Your links, open counts. Built.
    Settings › Pro's "Delete all my links" revokes them all and erases the
    account. The Worker serves the landing page's stylesheet, script, font
    and favicon from `links-worker/public/_/` (Workers static assets, behind
@@ -906,8 +950,7 @@ Tokens were decoded in the page, and only their claims were recorded.
    - The landing page shows the name, type, size and caption, and "Open in
      OneDrive". Images get the inline preview, loaded straight from
      OneDrive; PDFs get none until Verification 20.
-   - Tested locally end to end on the private feed. File links in chats go
-     through the chat's drive and aren't tested yet.
+   - Tested locally end to end on the private feed.
    - Known gaps:
      - Two devices don't share the lock. If one is deleting a released
        permission while the other makes a new link to the same file, the
@@ -948,8 +991,28 @@ Tokens were decoded in the page, and only their claims were recorded.
      changing one link at once; a private file link naming an address with
      no Microsoft account. A successful invite, and the file page it leads
      to, still need a second account (Verification 6, 7).
-5. **Lifecycle.** Edit and delete propagation through `link-outbox`,
-   expiry and cron, freeze on pro end, takedown, chat leave and delete.
+5. **Lifecycle.** Edit and delete propagation, expiry and cron, freeze on pro
+   end, takedown, chat leave and delete. Built 2026-12-17, as "Milkbox client
+   changes" and "Lifecycle" now describe. Four things differ from the first
+   design:
+   - Frozen is worked out from Pro, not stored (`frozen_at` is unused).
+   - The Worker retires expired links, not the client.
+   - Deleted drops are found by comparison, not queued.
+   - "Disable every link they have" starts from one of the account's links,
+     not from its account id.
+
+   Tested locally on 2026-12-17: the Worker in `workerd` (also the one it
+   replaces, on the new schema), and the app in Edge against that Worker,
+   with sign-in and OneDrive stood in for: edits on- and offline, deletion
+   here and on a second device, OneDrive errors, expiry, a guest's links when
+   they're removed and when they leave, Pro ending, takedown, and the whole
+   folder deleted. Nothing there ran against the real OneDrive: verifications
+   3, 8 to 11, 15, 17 and 24 still need it.
+
+   **Deploy the Worker first.** An older Worker ignores `expiresAt` on a
+   create, so the new client would show an expiry it never made. Links whose
+   drops were deleted before this shipped are revoked when the owner next
+   opens the new client.
 6. **Docs and copy.** Every other row of "Claims this changes" (README,
    CONTRIBUTING, Settings › About, the consent variant, SECURITY.md, the
    runbook, the auth comment), plus `mb.direct/privacy`. Each row can also
@@ -977,6 +1040,7 @@ Two personal accounts A (pro) and B, plus a logged-out browser:
 10. Admin disables a link → page says disabled; A sees it in Your links.
 11. Offline: the Link action says it needs a connection; deleting a linked
     drop offline then reconnecting removes the link.
+    An edit made offline reaches the link too.
 12. Token checks: a Milkbox ID token, an expired token and a token from
     another app are all refused by `/api/*`.
 13. Custom names: A takes `sam-wedding`; B is told it's taken; `api` and
@@ -1043,4 +1107,4 @@ Two personal accounts A (pro) and B, plus a logged-out browser:
 ## Open questions
 
 No product questions are open; every decision is in the table at the top.
-The spikes are done, and phase 1 is live.
+The spikes are done, and phases 1 to 4 are live.

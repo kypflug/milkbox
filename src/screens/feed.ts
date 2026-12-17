@@ -34,7 +34,8 @@ import { getAccountId } from '../services/auth';
 import { showToast } from '../components/toast';
 import { putShareInbox } from '../services/share-inbox';
 import { iconArrowDown, iconBottle, iconChevronDown, iconClose } from '../components/icons';
-import { dropKey, getLinkState, onLinksChange } from '../services/links';
+import { editFollowUp } from '../services/link-lifecycle';
+import { dropKey, getLinkState, linksForDrop, isLive, onLinksChange } from '../services/links';
 import { onProChange } from '../services/pro';
 import { showLinkSheet } from './link-sheet';
 import { createLimiter } from '../utils/limit';
@@ -1021,7 +1022,15 @@ export async function renderFeed(
     }, 5000);
     pendingDeletes.set(mkey(id), timer);
     void refresh();
-    showToast('Drop deleted', 'info', {
+    void announceDelete(id, timer);
+  }
+
+  /** The delete has started counting down: say so, with its way back, and that the drop's short links go with it. */
+  async function announceDelete(id: string, timer: ReturnType<typeof setTimeout>): Promise<void> {
+    const links = await linksForDrop(scopeId, id).catch(() => []);
+    const live = links.filter(link => isLive(link)).length;
+    const ending = live === 0 ? '' : live === 1 ? '. Its short link stops working' : `. Its ${live} short links stop working`;
+    showToast(`Drop deleted${ending}`, 'info', {
       label: 'Undo',
       duration: 5000,
       onClick: () => {
@@ -1108,20 +1117,26 @@ export async function renderFeed(
   }
 
   function startInlineEdit(card: HTMLElement, record: DropRecord): void {
-    const textEl = card.querySelector<HTMLElement>('.drop-text');
-    if (!textEl || card.querySelector('.drop-edit')) return;
+    const isLink = record.meta.kind === 'link';
+    const contentEl = card.querySelector<HTMLElement>(isLink ? '.drop-link' : '.drop-text');
+    if (!contentEl || card.querySelector('.drop-edit')) return;
     const editor = document.createElement('div');
     editor.className = 'drop-edit';
     editor.innerHTML = `
-      <textarea class="drop-edit-input" aria-label="Edit drop"></textarea>
+      ${
+        isLink
+          ? '<input class="drop-edit-input" type="url" autocomplete="off" autocapitalize="none" spellcheck="false" enterkeyhint="done" aria-label="Edit address">'
+          : '<textarea class="drop-edit-input" aria-label="Edit drop"></textarea>'
+      }
       <div class="drop-edit-row">
         <button class="drop-edit-cancel">Cancel</button>
         <button class="drop-edit-save">Save</button>
       </div>
     `;
-    const input = editor.querySelector<HTMLTextAreaElement>('.drop-edit-input')!;
-    input.value = record.meta.text || '';
-    textEl.replaceWith(editor);
+    const input = editor.querySelector<HTMLTextAreaElement | HTMLInputElement>('.drop-edit-input')!;
+    const before = (isLink ? record.meta.url : record.meta.text) || '';
+    input.value = before;
+    contentEl.replaceWith(editor);
     // The list no longer matches its markup — the next refresh must rebuild.
     renderedHtml = '';
     input.focus();
@@ -1138,19 +1153,33 @@ export async function renderFeed(
       void refresh();
     });
     const saveBtn = editor.querySelector<HTMLButtonElement>('.drop-edit-save')!;
+    if (isLink) {
+      input.addEventListener('keydown', e => {
+        if ((e as KeyboardEvent).key === 'Enter') saveBtn.click();
+      });
+    }
     saveBtn.addEventListener('click', async () => {
-      const text = input.value.trim();
-      if (!text || text === record.meta.text) {
+      const typed = input.value.trim();
+      if (!typed || typed === before) {
         closeEditor();
         void refresh();
         return;
       }
+      if (isLink && !isBareUrl(typed)) {
+        showToast('Enter a web address that starts with http:// or https://', 'error');
+        input.focus();
+        return;
+      }
+      // A title came with the old address.
+      const content = isLink ? { url: typed, link: { domain: domainOf(typed) } } : { text: typed };
+      const meta: DropMeta = { ...record.meta, ...content, editedAt: Date.now() };
       // The editor stays until the edit is queued. If it is refused, what
       // was typed is still there, to copy or to try again; Cancel draws the
       // card as stored.
       saveBtn.disabled = true;
       try {
-        await coordinator.enqueueEdit(scope, { ...record.meta, text, editedAt: Date.now() });
+        // Its short links follow, once it's in OneDrive.
+        await coordinator.enqueueEdit(scope, meta, await editFollowUp(scopeId, meta));
       } catch (err) {
         saveBtn.disabled = false;
         if (err instanceof db.StaleStoreError) {

@@ -286,4 +286,26 @@
   line-height: 1.3;
   color: var(--ink-3);
 }
+/* Under its row: what to do about a code an account has. */
+.settings-code-row:has(.settings-code-form) { flex-wrap: wrap; }
+.settings-code-form {
+  flex: 1 0 100%;
+  display: grid;
+  gap: 8px;
+}
+.settings-code-form .settings-hint { margin: 0; }
+.settings-code-form .settings-input { width: 100%; }
+.settings-check {
+  display: flex;
+  align-items: baseline;
+  gap: 8px;
+  font: var(--type-label);
+  color: var(--ink);
+  cursor: pointer;
+}
+.settings-check input {
+  margin: 0;
+  accent-color: var(--accent);
+}
+.settings-sublabel-next { margin-top: 16px; }
 .settings-button-small { padding: 5px 12px; flex: none; }

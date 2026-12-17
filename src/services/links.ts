@@ -7,10 +7,11 @@
  * Pro on: the mirror refreshes whenever the Pro record does (launch, focus,
  * opening Settings), and an account without that record has none.
  *
- * Links go to URL, text and file drops, public or private (phases 2–4).
- * A private link names the people who may open it, by address. A link
- * holds a copy of its drop as it was made; editing or deleting the drop
- * doesn't change it yet. A file link also needs OneDrive permissions on the
+ * Links go to URL, text and file drops, public or private. A private link
+ * names the people who may open it, by address. A link follows its drop: an
+ * edit changes it and a deletion ends it (link-lifecycle.ts). One that has
+ * expired is cleared away by mb.direct, as if revoked, at the next refresh
+ * at the latest. A file link also needs OneDrive permissions on the
  * file (link-sharing.ts): sharing links, or an invite per person, made
  * before the link, and removed when no link uses them any more. Making,
  * changing who can open, revoking and erasing go through there, under its
@@ -20,7 +21,7 @@
 import { onBroadcast, postBroadcast } from './broadcast';
 import { getSetting, putSetting } from './db';
 import {
-  changeShortLinkAccess,
+  changeShortLink,
   createShortLink,
   deleteMyData,
   deleteShortLink,
@@ -184,6 +185,13 @@ export async function linksForDrop(scopeId: string, dropId: string): Promise<Sho
 
 let refreshing: Promise<void> | null = null;
 let again = false;
+/** When this page asked for the newest list it has written. */
+let listedAt = 0;
+
+/** Whether the mirror has been read from mb.direct since `at`, so it has any link made elsewhere before then. */
+export function listedSince(at: number): boolean {
+  return listedAt > at;
+}
 
 /** Re-read the list from mb.direct: only for an account that turned Pro on and is still connected. */
 export function refreshLinks(): Promise<void> {
@@ -201,6 +209,7 @@ export function refreshLinks(): Promise<void> {
         // may be newer than it: a create or revoke missing from it, or
         // another refresh. Then the list isn't written, and it's read again.
         const started = (await readMirror()).gen;
+        const asked = Date.now();
         let links: ShortLink[];
         let pendingReleases: number;
         try {
@@ -211,6 +220,7 @@ export function refreshLinks(): Promise<void> {
         }
         const wrote = await withMirrorLock(async () => {
           if ((await readMirror()).gen !== started) return false;
+          listedAt = asked;
           await writeMirror({ links, gen: started + 1 });
           return true;
         });
@@ -261,17 +271,18 @@ export async function createLink(input: NewShortLink): Promise<ShortLink> {
 export async function createFileLink(
   drop: DropMeta,
   scopeId: string,
-  opts: { name?: string; host?: string; access: LinkAccess },
+  opts: Pick<NewShortLink, 'name' | 'host' | 'access' | 'expiresAt'>,
 ): Promise<ShortLink> {
   const file = drop.file;
   if (!file?.path) throw new FileGoneError();
-  const { name, host, access } = opts;
+  const { name, host, access, expiresAt } = opts;
   return shareFile({ scopeId, path: file.path, access, preview: drop.kind === 'image' }, shared =>
     createLink({
       kind: 'file',
       dropId: drop.id,
       scopeId,
       access,
+      expiresAt,
       attemptId: shared.attemptId,
       ...(name ? { name } : {}),
       ...(host ? { host } : {}),
@@ -293,31 +304,42 @@ export async function createFileLink(
 }
 
 /**
- * Change who can open a link: anyone with it, or the people it names. A
- * file link's OneDrive permissions change with it (link-sharing.ts): the
- * new ones are made first, and the old ones no link uses any more are
- * removed after. `drop` is the link's drop, to find its file.
+ * Change who can open a link (anyone with it, or the people it names), when
+ * it expires, or both; what's left out stays. A file link's OneDrive
+ * permissions change with who can open it (link-sharing.ts): the new ones
+ * are made first, and the old ones no link uses any more are removed after.
+ * `drop` is the link's drop, to find its file.
  */
-export async function changeLinkAccess(link: ShortLink, drop: DropMeta, access: LinkAccess): Promise<ShortLink> {
+export async function changeLink(
+  link: ShortLink,
+  drop: DropMeta,
+  { access, expiresAt }: { access?: LinkAccess; expiresAt?: number | null },
+): Promise<ShortLink> {
   let changed: ShortLink;
-  if (link.kind === 'file') {
+  if (link.kind === 'file' && access) {
     const file = drop.file;
     if (!file?.path) throw new FileGoneError();
     ({ link: changed } = await shareFile(
       { scopeId: link.scopeId, path: file.path, access, preview: drop.kind === 'image' },
       async shared => {
         const { attemptId, ...share } = shared;
-        const answer = await changeShortLinkAccess(link, access, { share, attemptId });
+        const answer = await changeShortLink(link, { access, file: { share, attemptId }, expiresAt });
         await changeMirror(links => withChanged(links, answer.link));
         return answer;
       },
       answer => answer.release,
     ));
   } else {
-    ({ link: changed } = await changeShortLinkAccess(link, access));
+    ({ link: changed } = await changeShortLink(link, { access, expiresAt }));
     await changeMirror(links => withChanged(links, changed));
   }
   return changed;
+}
+
+/** Give a link its drop's new address or text (link-lifecycle.ts). */
+export async function changeLinkContent(link: ShortLink, content: { url: string } | { text: string }): Promise<void> {
+  const { link: changed } = await changeShortLink(link, content);
+  await changeMirror(links => withChanged(links, changed));
 }
 
 /**

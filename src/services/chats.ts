@@ -222,6 +222,20 @@ export async function deleteChatFolder(chatId: string): Promise<void> {
   }
 }
 
+/**
+ * Whether the account's own OneDrive holds a chat's folder: whether it hosts
+ * the chat. As with hasJoinedPointer, only a 404 says no.
+ */
+export async function hasHostedChat(chatId: string): Promise<boolean> {
+  try {
+    await graphFetch(`${itemByPathUrl(APPROOT, `${CHATS_FOLDER}/${chatId}`)}?$select=id`);
+    return true;
+  } catch (err) {
+    if (isGoneError(err)) return false;
+    throw err;
+  }
+}
+
 // ─── invite links ───
 
 export interface InviteLink {
@@ -348,10 +362,21 @@ export interface ChatPermission {
   granteeIds: string[];
 }
 
+/**
+ * Who can open the chat, as its host is told: all of it, or an error. A
+ * member missing from a list cut short would pass for one with no access.
+ */
 export async function listChatPermissions(chat: { driveId: string; itemId: string }): Promise<ChatPermission[]> {
-  const res = await graphFetch(`${GRAPH_BASE}/drives/${chat.driveId}/items/${chat.itemId}/permissions`, undefined, 'share');
-  const data: { value: Array<Record<string, unknown>> } = await res.json();
-  return (data.value || []).map(raw => {
+  const listed: Array<Record<string, unknown>> = [];
+  let url = `${GRAPH_BASE}/drives/${chat.driveId}/items/${chat.itemId}/permissions`;
+  while (url) {
+    const res = await graphFetch(url, undefined, 'share');
+    const data: { value?: Array<Record<string, unknown>>; '@odata.nextLink'?: string } = await res.json();
+    if (!Array.isArray(data.value)) throw new Error('OneDrive returned an unexpected permissions page');
+    listed.push(...data.value);
+    url = data['@odata.nextLink'] || '';
+  }
+  return listed.map(raw => {
     const identities: Array<{ user?: { id?: string; displayName?: string } }> = [];
     const v2 = raw.grantedToIdentitiesV2;
     if (Array.isArray(v2)) identities.push(...(v2 as typeof identities));
@@ -365,6 +390,11 @@ export async function listChatPermissions(chat: { driveId: string; itemId: strin
       granteeIds: identities.map(i => i.user?.id || '').filter(Boolean),
     };
   }).filter(p => p.id);
+}
+
+/** A member's own grant on the chat: deleting it removes them. Undefined when they have none, or only a link's. */
+export function directGrant(permissions: ChatPermission[], memberId: string): ChatPermission | undefined {
+  return permissions.find(permission => !permission.isLink && permission.granteeIds.includes(memberId));
 }
 
 export async function deleteChatPermission(chat: { driveId: string; itemId: string }, permissionId: string): Promise<void> {

@@ -864,11 +864,19 @@ export type QueueEditOutcome = 'queued' | 'refused' | 'missing' | 'unversioned';
  * - 'unversioned': it is stored, with no eTag. That is how a discard leaves
  *   it when it has no original to restore (discardOutboxRecord's
  *   'invalidated'), until a pass has stored the server's version again.
+ *
+ * `alongside` is settings rows written in the same transaction, and only if
+ * the edit is queued: what else the edit asks for (its short links' new
+ * content), so that closing the app can't keep one without the other.
  */
-export async function queueEdit(ref: ScopeRef, meta: DropMeta): Promise<QueueEditOutcome> {
+export async function queueEdit(
+  ref: ScopeRef,
+  meta: DropMeta,
+  alongside: ReadonlyArray<[string, unknown]> = [],
+): Promise<QueueEditOutcome> {
   const conditional = ref.scopeId.startsWith('chat:');
   let outcome: QueueEditOutcome = 'refused';
-  await writeForScope(ref, ['outbox', 'drops'], t => {
+  await writeForScope(ref, ['outbox', 'drops', 'settings'], t => {
     const outbox = t.objectStore('outbox');
     const drops = t.objectStore('drops');
     const queued = outbox.get(meta.id) as IDBRequest<OutboxRecord | undefined>;
@@ -907,6 +915,7 @@ export async function queueEdit(ref: ScopeRef, meta: DropMeta): Promise<QueueEdi
         // replace. The feed shows the edit from its row either way.
         const movedOn = earlier !== undefined && held?.eTag !== earlier.prevETag;
         if (held && !movedOn) drops.put({ ...held, meta } satisfies StoredDropRecord);
+        for (const [key, value] of alongside) t.objectStore('settings').put(value, key);
         outcome = 'queued';
       };
     };

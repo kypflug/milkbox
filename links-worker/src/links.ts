@@ -1,8 +1,14 @@
 /**
- * Short links: URL, text and file links, public or private (phases 2–4).
- * Create, list, change who can open, revoke, custom-name checks, and erasing
- * an account's links. Every route here has already passed CORS and
- * creator-token validation.
+ * Short links: URL, text and file links, public or private. Create, list,
+ * change, revoke, expire, custom-name checks, and erasing an account's
+ * links. Every route here has already passed CORS and creator-token
+ * validation.
+ *
+ * When Pro ends, an account's links are frozen: they keep opening, and the
+ * owner can still revoke them, but not change them or make more. That's what
+ * a change or a create asks of an account that isn't Pro, so nothing marks
+ * the links, and becoming Pro again unfreezes them. (`links.frozen_at` is
+ * unused.)
  *
  * A private link names the people who may open it, by address (at most 25);
  * resolve.ts asks visitors to sign in and checks. A private file link also
@@ -39,12 +45,16 @@ const CREATES_PER_WINDOW = 200;
 /** As validate-drop.ts. */
 const MAX_URL = 2_048;
 const MAX_TEXT = 65_536;
+const MAX_REASON = 200;
 /** People a private link may name. */
 const MAX_EMAILS = 25;
-/** The rest of a create, or a change of access: up to 25 addresses and their invites. */
-const ACCESS_BODY_MAX = 32_768;
-/** A text drop at the limit, JSON-escaped at its worst (\u0000 is 6 bytes), plus the rest. */
-const CREATE_BODY_MAX = MAX_TEXT * 6 + ACCESS_BODY_MAX;
+/**
+ * A create, or a change: a text drop at the limit, JSON-escaped at its worst
+ * (\u0000 is 6 bytes), plus the rest, with up to 25 addresses and their invites.
+ */
+const LINK_BODY_MAX = MAX_TEXT * 6 + 32_768;
+/** The furthest off a link may expire, if it does at all. */
+const MAX_EXPIRY_MS = 366 * DAY_MS;
 const LINKS_PAGE = 500;
 const EXCERPT_CHARS = 200;
 
@@ -91,7 +101,6 @@ interface LinkRow {
   expires_at: number | null;
   opens: number;
   last_opened_at: number | null;
-  frozen_at: number | null;
   disabled_at: number | null;
   disabled_reason: string | null;
   file_name: string | null;
@@ -138,14 +147,15 @@ function ledgerStatement(env: Env, owner: string): D1PreparedStatement {
 }
 
 /**
- * SQL: whether a live link of the row's owner, other than any with code
- * `except` (a parameter), lists the `od_permissions` row's permission.
+ * SQL: whether a live link of the row's owner lists the `od_permissions`
+ * row's permission. `which` narrows the links that count, as `other`: a
+ * revoke leaves out the link it's revoking.
  */
-function usedByLiveLink(except: string | null): string {
+function usedByLiveLink(which: string | null): string {
   return `EXISTS (
     SELECT 1 FROM links AS other, json_each(other.od_permissions) AS used
     WHERE other.owner = od_permissions.owner AND other.od_item_id = od_permissions.item_id
-      ${except ? `AND other.code != ${except}` : ''}
+      ${which ? `AND ${which}` : ''}
       AND json_extract(used.value, '$.permissionId') = od_permissions.permission_id)`;
 }
 
@@ -194,7 +204,6 @@ function linkView(row: LinkRow) {
     expiresAt: row.expires_at,
     opens: row.opens,
     lastOpenedAt: row.last_opened_at,
-    frozenAt: row.frozen_at,
     disabledAt: row.disabled_at,
     disabledReason: row.disabled_reason,
     file: row.kind === 'file' ? { name: row.file_name, size: row.file_size, mime: row.file_mime } : null,
@@ -204,7 +213,7 @@ function linkView(row: LinkRow) {
 /** `host` is the personal domain the link opens on now: null if it was made for none, or that one's off. */
 const VIEW_COLUMNS = `code, custom, drop_id, scope_id, kind, visibility, allowed_emails, target_url,
        substr(text, 1, ${EXCERPT_CHARS}) AS excerpt, created_at, updated_at, expires_at, opens,
-       last_opened_at, frozen_at, disabled_at, disabled_reason, file_name, file_size, file_mime,
+       last_opened_at, disabled_at, disabled_reason, file_name, file_size, file_mime,
        CASE WHEN ${onOpenDomain('links')} THEN host END AS host`;
 const SELECT_VIEW = `SELECT ${VIEW_COLUMNS} FROM links`;
 
@@ -269,6 +278,15 @@ function checkOneDriveUrl(value: unknown): string {
   }
   if (url.href.length > MAX_URL) throw new HttpError(400, 'bad-file');
   return url.href;
+}
+
+/** When a link expires: a time from now to a year off, or null for never. */
+function checkExpiry(value: unknown, now: number): number | null {
+  if (value === null) return null;
+  if (typeof value !== 'number' || !Number.isSafeInteger(value) || value <= now || value > now + MAX_EXPIRY_MS) {
+    throw new HttpError(400, 'bad-expiry');
+  }
+  return value;
 }
 
 /** Who can open a link: anyone with it, or the people it names. */
@@ -417,6 +435,7 @@ interface NewLink {
   /** Text: the body. File: the caption. */
   text: string | null;
   access: Access;
+  expiresAt: number | null;
   file: (FileMeta & Omit<FileShare, 'viewUrl'> & { scopeId: string }) | null;
   /** A file link's create (see link_attempts); null for other kinds. */
   attemptId: string | null;
@@ -436,8 +455,8 @@ function insertLink(env: Env, code: string, custom: boolean, link: NewLink): D1P
   return env.DB.prepare(
     `INSERT INTO links (code, custom, owner, drop_id, scope_id, kind, visibility, target_url, text, created_at, updated_at,
                         embed_url, file_name, file_size, file_mime, od_item_id, od_permissions, allowed_emails, write_id,
-                        host)
-     SELECT ?1, ?2, ?3, ?4, ?5, ?6, ?17, ?7, ?8, ?9, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?18, ?19, ?20
+                        host, expires_at)
+     SELECT ?1, ?2, ?3, ?4, ?5, ?6, ?17, ?7, ?8, ?9, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?18, ?19, ?20, ?21
      WHERE NOT EXISTS (SELECT 1 FROM retired_codes WHERE code = ?1)
        AND NOT EXISTS (SELECT 1 FROM link_attempts WHERE owner = ?3 AND attempt_id = ?16)
      RETURNING ${VIEW_COLUMNS}`,
@@ -462,6 +481,7 @@ function insertLink(env: Env, code: string, custom: boolean, link: NewLink): D1P
     link.access.visibility === 'private' ? JSON.stringify(link.access.emails) : null,
     link.writeId,
     link.host,
+    link.expiresAt,
   );
 }
 
@@ -599,16 +619,17 @@ async function insertNamed(env: Env, name: string, link: NewLink): Promise<LinkR
 
 /**
  * POST /api/links { kind, visibility, allowedEmails?, dropId, scopeId, name?,
- * host?, url | text | file, attemptId?, text? } → 201 with the link. A
+ * host?, expiresAt?, url | text | file, attemptId?, text? } → 201 with the link. A
  * private link names 1–25 people by address; a private file link has an
  * invite on the file for each. A file link's `text` is its caption, and
  * `attemptId` names the create (see link_attempts). `host` is the caller's
  * personal domain, for a link that opens there too; without it (or from an
- * app that doesn't know about them) it opens at mb.direct only.
+ * app that doesn't know about them) it opens at mb.direct only. Without
+ * `expiresAt` it never expires.
  */
 export async function createLink(request: Request, env: Env, creator: Creator): Promise<Response> {
   await requirePro(env, creator);
-  const body = await readJsonObject(request, CREATE_BODY_MAX);
+  const body = await readJsonObject(request, LINK_BODY_MAX);
   const now = Date.now();
 
   const kind = body.kind;
@@ -633,6 +654,7 @@ export async function createLink(request: Request, env: Env, creator: Creator): 
     target: kind === 'url' ? await checkTarget(env, body.url, request) : file ? file.viewUrl : null,
     text: kind === 'text' ? checkText(body.text) : kind === 'file' ? checkCaption(body.text) : null,
     access,
+    expiresAt: checkExpiry(body.expiresAt ?? null, now),
     file: null,
     attemptId: null,
     now,
@@ -671,12 +693,14 @@ export async function createLink(request: Request, env: Env, creator: Creator): 
 /**
  * GET /api/links[?before=<cursor>] — the caller's links, newest first, a page
  * at a time. The cursor is `<createdAt>.<code>` of the last link on a page.
- * Frozen links are listed too: the owner can always see and revoke them.
+ * Pro or not: the owner can always see and revoke them. Any that have
+ * expired are cleared away first (see expireStatements).
  */
 export async function listLinks(request: Request, env: Env, creator: Creator): Promise<Response> {
   const before = new URL(request.url).searchParams.get('before');
   const cursor = before === null ? null : CURSOR.exec(before);
   if (before !== null && !cursor) throw new HttpError(400, 'bad-cursor');
+  if (!cursor) await expireOwnLinks(env, creator.oid, Date.now());
   const statement = cursor
     ? env.DB.prepare(
         `${SELECT_VIEW} WHERE owner = ?1 AND (created_at < ?2 OR (created_at = ?2 AND code < ?3))
@@ -760,12 +784,12 @@ export async function deleteLink(env: Env, creator: Creator, rawCode: string, re
       env.DB.prepare(
         `UPDATE od_permissions SET released_at = ?3
          WHERE owner = ?2 AND adopted = 0 AND released_at IS NULL
-           AND ${LISTED_BY_REVOKED} AND NOT ${usedByLiveLink('?1')}`,
+           AND ${LISTED_BY_REVOKED} AND NOT ${usedByLiveLink('other.code != ?1')}`,
       ),
     ),
     bind(
       env.DB.prepare(
-        `DELETE FROM od_permissions WHERE owner = ?2 AND adopted = 1 AND ${LISTED_BY_REVOKED} AND NOT ${usedByLiveLink('?1')}`,
+        `DELETE FROM od_permissions WHERE owner = ?2 AND adopted = 1 AND ${LISTED_BY_REVOKED} AND NOT ${usedByLiveLink('other.code != ?1')}`,
       ),
     ),
     bind(
@@ -796,60 +820,76 @@ export async function deleteLink(env: Env, creator: Creator, rawCode: string, re
   return json({ release: ((results[4]?.results ?? []) as ReleaseRow[]).map(releaseView) });
 }
 
-// ─── change who can open ───
+// ─── change ───
 
-interface AccessRow {
+interface ChangeRow {
   kind: 'url' | 'text' | 'file';
   scope_id: string;
   file_mime: string | null;
   od_item_id: string | null;
   od_permissions: string | null;
   updated_at: number;
-  frozen_at: number | null;
+  expires_at: number | null;
   disabled_at: number | null;
 }
 
 /**
- * PATCH /api/links/:code?created=<createdAt> { visibility, allowedEmails?,
- * updatedAt, attemptId?, file? } → { link, release }: who can open the
- * link, anyone with it or the people it names, now. Owner and Pro, not
- * frozen or disabled. `updatedAt` is the link as the client last saw it: if
- * it changed since (on another device), `409 link-changed`, and nothing
- * does.
+ * PATCH /api/links/:code?created=<createdAt> { updatedAt, visibility?,
+ * allowedEmails?, file?, attemptId?, url?, text?, expiresAt? } →
+ * { link, release }: change who can open the link, where a URL link goes,
+ * what a text link says, or when it expires (null: never). What isn't given
+ * stays as it is. The owner's, while they're Pro (after that their links are
+ * frozen), and not once it's disabled or expired. `updatedAt` is the link as
+ * the client last saw it: if it changed since (on another device),
+ * `409 link-changed`, and nothing does.
  *
- * A file link's `file` is `{ driveId?, itemId, viewUrl, embedUrl?,
- * permissions }` as for a create, every permission it's to use from now on
- * (the client asks OneDrive again for ones it keeps: the same ids come
- * back), under a new `attemptId`. In one transaction the link takes them,
- * and its old ones that no live link uses any more join the list of
- * releases, as after a revoke; `release` is that list.
+ * `visibility` (with a private link's `allowedEmails`) is who can open it,
+ * from now on. For a file link it comes with `file`, `{ driveId?, itemId,
+ * viewUrl, embedUrl?, permissions }` as for a create: every permission it's
+ * to use from now on (the client asks OneDrive again for ones it keeps: the
+ * same ids come back), under a new `attemptId`. In one transaction the link
+ * takes them, and its old ones that no live link uses any more join the list
+ * of releases, as after a revoke; `release` is that list.
  */
-export async function changeAccess(request: Request, env: Env, creator: Creator, rawCode: string): Promise<Response> {
-  await requirePro(env, creator);
+export async function changeLink(request: Request, env: Env, creator: Creator, rawCode: string): Promise<Response> {
+  if (!(await entitlement(env, creator.oid)).pro) throw new HttpError(403, 'link-frozen');
   const code = rawCode.toLowerCase();
   if (!CODE.test(code)) throw new HttpError(404, 'not-found');
   const createdParam = new URL(request.url).searchParams.get('created');
   if (createdParam === null || !/^\d{1,16}$/.test(createdParam)) throw new HttpError(400, 'bad-created');
   const created = Number(createdParam);
-  const body = await readJsonObject(request, ACCESS_BODY_MAX);
-  const access = checkAccess(body);
+  const body = await readJsonObject(request, LINK_BODY_MAX);
+  const started = Date.now();
+  const changesAccess = body.visibility !== undefined;
+  if (!changesAccess && (body.allowedEmails !== undefined || body.file !== undefined)) throw new HttpError(400, 'bad-visibility');
+  const access = changesAccess ? checkAccess(body) : null;
+  const expiresAt = body.expiresAt === undefined ? undefined : checkExpiry(body.expiresAt, started);
+  if (!access && expiresAt === undefined && body.url === undefined && body.text === undefined) {
+    throw new HttpError(400, 'no-change');
+  }
   const expected = body.updatedAt;
   if (typeof expected !== 'number' || !Number.isSafeInteger(expected) || expected < 0) throw new HttpError(400, 'bad-updated');
 
   const row = await env.DB.prepare(
-    `SELECT kind, scope_id, file_mime, od_item_id, od_permissions, updated_at, frozen_at, disabled_at
+    `SELECT kind, scope_id, file_mime, od_item_id, od_permissions, updated_at, expires_at, disabled_at
      FROM links WHERE code = ?1 AND owner = ?2 AND created_at = ?3`,
   )
     .bind(code, creator.oid, created)
-    .first<AccessRow>();
+    .first<ChangeRow>();
   if (!row) throw new HttpError(404, 'not-found');
   if (row.disabled_at !== null) throw new HttpError(409, 'link-disabled');
-  if (row.frozen_at !== null) throw new HttpError(403, 'link-frozen');
+  // Never brought back: it may be cleared away at any moment, here or by the cron.
+  if (row.expires_at !== null && row.expires_at <= started) throw new HttpError(409, 'link-expired');
   if (row.updated_at !== expected) throw new HttpError(409, 'link-changed');
+
+  if (body.url !== undefined && row.kind !== 'url') throw new HttpError(400, 'bad-url');
+  if (body.text !== undefined && row.kind !== 'text') throw new HttpError(400, 'bad-text');
+  const target = body.url === undefined ? undefined : await checkTarget(env, body.url, request);
+  const text = body.text === undefined ? undefined : checkText(body.text);
 
   let share: FileShare | null = null;
   let attemptId: string | null = null;
-  if (row.kind === 'file') {
+  if (access && row.kind === 'file') {
     if (typeof body.file !== 'object' || body.file === null || Array.isArray(body.file)) throw new HttpError(400, 'bad-file');
     share = checkFileShare(body.file as Record<string, unknown>, access, row.file_mime ?? '');
     // The same file, in the same place: a new item would be a new link.
@@ -867,29 +907,32 @@ export async function changeAccess(request: Request, env: Env, creator: Creator,
 
   // Marks this write, so the statements after it take effect only if it went through.
   const writeId = crypto.randomUUID();
+  const values: Array<string | number | null> = [code, creator.oid, created, expected, started, attemptId];
+  const param = (value: string | number | null) => `?${values.push(value)}`;
+  const sets = [`updated_at = ${param(now)}`, `write_id = ${param(writeId)}`];
+  if (access) {
+    sets.push(
+      `visibility = ${param(access.visibility)}`,
+      `allowed_emails = ${param(access.visibility === 'private' ? JSON.stringify(access.emails) : null)}`,
+    );
+  }
+  if (share) {
+    sets.push(
+      `target_url = ${param(share.viewUrl)}`,
+      `embed_url = ${param(share.embedUrl)}`,
+      `od_permissions = ${param(storedPermissions(share.permissions))}`,
+    );
+  }
+  if (target !== undefined) sets.push(`target_url = ${param(target)}`);
+  if (text !== undefined) sets.push(`text = ${param(text)}`);
+  if (expiresAt !== undefined) sets.push(`expires_at = ${param(expiresAt)}`);
   const update = env.DB.prepare(
-    `UPDATE links SET visibility = ?4, allowed_emails = ?5, updated_at = ?6, write_id = ?12,
-       target_url = CASE WHEN kind = 'file' THEN ?7 ELSE target_url END,
-       embed_url = CASE WHEN kind = 'file' THEN ?8 ELSE embed_url END,
-       od_permissions = CASE WHEN kind = 'file' THEN ?9 ELSE od_permissions END
-     WHERE code = ?1 AND owner = ?2 AND created_at = ?3 AND updated_at = ?10
-       AND frozen_at IS NULL AND disabled_at IS NULL
-       AND NOT EXISTS (SELECT 1 FROM link_attempts WHERE owner = ?2 AND attempt_id = ?11)
+    `UPDATE links SET ${sets.join(', ')}
+     WHERE code = ?1 AND owner = ?2 AND created_at = ?3 AND updated_at = ?4
+       AND disabled_at IS NULL AND (expires_at IS NULL OR expires_at > ?5)
+       AND NOT EXISTS (SELECT 1 FROM link_attempts WHERE owner = ?2 AND attempt_id = ?6)
      RETURNING ${VIEW_COLUMNS}`,
-  ).bind(
-    code,
-    creator.oid,
-    created,
-    access.visibility,
-    access.visibility === 'private' ? JSON.stringify(access.emails) : null,
-    now,
-    share?.viewUrl ?? null,
-    share?.embedUrl ?? null,
-    share ? storedPermissions(share.permissions) : null,
-    expected,
-    attemptId,
-    writeId,
-  );
+  ).bind(...values);
   const statements = [update];
   if (share) {
     const write = { code, owner: creator.oid, writeId, now, attemptId };
@@ -919,11 +962,88 @@ export async function changeAccess(request: Request, env: Env, creator: Creator,
     if (attemptId && (await attemptTaken(env, { owner: creator.oid, attemptId }))) {
       throw new HttpError(409, 'attempt-cancelled');
     }
-    // Changed, revoked, frozen or disabled between the read and the write.
+    // Changed, revoked, disabled or cleared away between the read and the write.
     throw new HttpError(409, 'link-changed');
   }
   const release = share ? ((results.at(-1)?.results ?? []) as ReleaseRow[]).map(releaseView) : [];
   return json({ link: linkView(changed), release });
+}
+
+// ─── expiry ───
+
+/**
+ * Clear away every link that's expired by `now` (of one account, or of all
+ * of them), as a revoke would: its code is retired, and its OneDrive
+ * permissions that no other link uses join the account's list of releases,
+ * for its app to remove. The Worker refuses a link from the moment it
+ * expires (resolve.ts), so this only decides when its OneDrive sharing goes.
+ * It's decided here, not by the app, so a device whose clock is wrong can't
+ * end a link early. One transaction, like a revoke.
+ */
+function expireStatements(env: Env, now: number, owner: string | null): D1PreparedStatement[] {
+  const expired = 'links.expires_at <= ?1 AND (?2 IS NULL OR links.owner = ?2)';
+  const unused = `(owner, item_id, permission_id) IN (
+      SELECT links.owner, links.od_item_id, json_extract(listed.value, '$.permissionId')
+      FROM links, json_each(links.od_permissions) AS listed WHERE ${expired})
+    AND NOT ${usedByLiveLink('(other.expires_at IS NULL OR other.expires_at > ?1)')}`;
+  return [
+    `UPDATE od_permissions SET released_at = ?1 WHERE adopted = 0 AND released_at IS NULL AND ${unused}`,
+    `DELETE FROM od_permissions WHERE adopted = 1 AND ${unused}`,
+    `INSERT OR REPLACE INTO retired_codes (code, owner, custom, retired_at, host)
+     SELECT code, owner, custom, ?1, host FROM links WHERE ${expired}`,
+    `DELETE FROM links WHERE ${expired}`,
+  ].map(sql => env.DB.prepare(sql).bind(now, owner));
+}
+
+/** The caller's own, when their app asks for the list: that's when it can remove what they release. */
+async function expireOwnLinks(env: Env, owner: string, now: number): Promise<void> {
+  const due = await env.DB.prepare('SELECT 1 FROM links WHERE owner = ?1 AND expires_at <= ?2 LIMIT 1').bind(owner, now).first();
+  if (due) await env.DB.batch(expireStatements(env, now, owner));
+}
+
+// ─── takedown ───
+
+/** Why a link was disabled, which its owner sees: a short line, or null for none given. */
+export function checkReason(value: unknown): string | null {
+  if (value === undefined || value === null) return null;
+  if (typeof value !== 'string' || value.length > MAX_REASON) throw new HttpError(400, 'bad-reason');
+  return value.replace(/\s+/g, ' ').trim() || null;
+}
+
+/**
+ * A link by code, for an admin. With `host`, only one made for that personal
+ * domain: the address reported is the link meant.
+ */
+export async function findLink(
+  env: Env,
+  rawCode: string,
+  host: string | null,
+): Promise<{ code: string; owner: string; createdAt: number } | null> {
+  const code = rawCode.toLowerCase();
+  if (!CODE.test(code)) return null;
+  const row = await env.DB.prepare('SELECT owner, created_at FROM links WHERE code = ?1 AND (?2 IS NULL OR host = ?2)')
+    .bind(code, host)
+    .first<{ owner: string; created_at: number }>();
+  return row && { code, owner: row.owner, createdAt: row.created_at };
+}
+
+/**
+ * Disable links: the page says so, and they can't be changed, only revoked.
+ * One link, or with `only` null every link the account has. Its OneDrive
+ * sharing stays, since only the owner's app can remove that, so a visitor
+ * who kept a file's own OneDrive address can still open it.
+ */
+export function disableLinksStatement(
+  env: Env,
+  owner: string,
+  only: { code: string; createdAt: number } | null,
+  reason: string | null,
+  now: number,
+): D1PreparedStatement {
+  return env.DB.prepare(
+    `UPDATE links SET disabled_at = ?2, disabled_reason = ?3, updated_at = max(?2, updated_at + 1)
+     WHERE owner = ?1 AND disabled_at IS NULL AND (?4 IS NULL OR (code = ?4 AND created_at = ?5))`,
+  ).bind(owner, now, reason, only?.code ?? null, only?.createdAt ?? null);
 }
 
 // ─── releases ───
@@ -1097,13 +1217,15 @@ export function erasedReleases(rows: unknown[]): Release[] {
 }
 
 /**
- * Daily: create counters and attempts past their day go, custom names past
+ * Daily: expired links are cleared away (expireStatements), create counters and
+ * attempts past their day go, custom names past
  * their hold are freed, a retired random code (kept forever, so it's never
  * issued again) stops naming its owner and their domain, and an erased
  * account's OneDrive permissions are forgotten 30 days on, whether or not its
  * app removed them.
  */
 export async function pruneLinks(env: Env, now = Date.now()): Promise<void> {
+  await env.DB.batch(expireStatements(env, now, null));
   await env.DB.batch([
     env.DB.prepare('DELETE FROM link_creates WHERE window_start <= ?1').bind(now - CREATE_WINDOW_MS),
     env.DB.prepare('DELETE FROM link_attempts WHERE at <= ?1').bind(now - CREATE_WINDOW_MS),

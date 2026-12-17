@@ -33,6 +33,7 @@ import * as device from './device';
 import * as notify from './notify';
 import { ConsentRequiredError, getAccessToken } from './auth';
 import { postBroadcast } from './broadcast';
+import { queueLinkOp } from './link-outbox';
 import { errorLabel, newPassCounts, recordPass, requestCount, type PassStats } from './sync-stats';
 import { PENDING_ACTION_KEY, type PendingAction } from './pending-actions';
 import {
@@ -317,13 +318,17 @@ export async function enqueueCreate(scope: Scope, meta: DropMeta, blob?: Blob): 
   void requestSync(scope, { force: true });
 }
 
-/** Queue an edit to an existing text drop. */
-export async function enqueueEdit(scope: Scope, meta: DropMeta): Promise<void> {
+/** Queue an edit to an existing text or link drop. `alongside` is stored with it, or not at all (db.queueEdit). */
+export async function enqueueEdit(
+  scope: Scope,
+  meta: DropMeta,
+  alongside: ReadonlyArray<[string, unknown]> = [],
+): Promise<void> {
   const scopeId = scopeIdOf(scope);
   // The row that sends the edit and the local copy that shows it at once
   // are written together or not at all (db.queueEdit): the editor is told
   // "not saved" only when nothing was queued.
-  const outcome = await db.queueEdit(scopeRefOf(scope), meta);
+  const outcome = await db.queueEdit(scopeRefOf(scope), meta, alongside);
   if (outcome === 'refused') throw await chatRefusal(scope, 'your edit was not saved');
   // A chat's edit that could only go out with no condition is never sent
   // (performOp), so it is not queued: said here, the editor still holds
@@ -2051,13 +2056,30 @@ export async function ensureInviteLink(chatId: string): Promise<string> {
   return link.webUrl;
 }
 
-/** Host: rotate the invite link — revokes the old link's grants. */
+/**
+ * How long a reset or a removal has to say it went through before
+ * link-lifecycle.ts asks OneDrive instead: well past the time limit on a
+ * request.
+ */
+const REMOVAL_HOLD_MS = 2 * 60_000;
+
+/**
+ * Host: rotate the invite link — revokes the old link's grants. Whoever that
+ * leaves without access has their files lose their "anyone" links after it,
+ * queued first as a removal's are (see removeMember).
+ */
 export async function rotateInviteLink(chatId: string): Promise<string> {
   const record = await db.getChat(chatId);
   if (!record) throw new Error('Unknown chat');
-  const permissions = await chatsApi.listChatPermissions(record);
-  for (const permission of permissions.filter(p => p.isLink)) {
-    await chatsApi.deleteChatPermission(record, permission.id);
+  const links = (await chatsApi.listChatPermissions(record)).filter(p => p.isLink).map(p => p.id);
+  if (links.length) {
+    const cleanup = { op: 'reset-files', chatId, links } as const;
+    await queueLinkOp({ ...cleanup, reset: false }, Date.now() + REMOVAL_HOLD_MS);
+    for (const id of links) await chatsApi.deleteChatPermission(record, id);
+    await queueLinkOp({ ...cleanup, reset: true }).catch(err => {
+      console.debug('[Chats] Could not confirm a reset; it will be looked up:', err);
+    });
+    emit({ type: 'chats-changed' });
   }
   const link = await chatsApi.createInviteLink(record);
   await db.patchChat(chatId, { shareUrl: link.webUrl });
@@ -2078,14 +2100,23 @@ export function getCachedMembers(scopeId: ScopeId): Promise<import('../types').C
  * whatever becomes of the roster read that follows. Rejecting there would
  * tell the host the removal had failed, and a second try could only answer
  * 'unsupported': there is no grant left for it to find.
+ *
+ * Their files lose their "anyone" links after it (link-lifecycle.ts), which
+ * is queued before the grant goes: afterwards nothing else would say it's
+ * owed, if the app closed or the answer never came.
  */
 export async function removeMember(chatId: string, memberId: string): Promise<void> {
   const record = await db.getChat(chatId);
   if (!record || record.role !== 'host') throw new Error('Only the host can remove members');
   const permissions = await chatsApi.listChatPermissions(record);
-  const direct = permissions.find(p => !p.isLink && p.granteeIds.includes(memberId));
+  const direct = chatsApi.directGrant(permissions, memberId);
   if (!direct) throw new Error('unsupported');
+  const cleanup = { op: 'member-files', chatId, memberId } as const;
+  await queueLinkOp({ ...cleanup, removed: false }, Date.now() + REMOVAL_HOLD_MS);
   await chatsApi.deleteChatPermission(record, direct.id);
+  await queueLinkOp({ ...cleanup, removed: true }).catch(err => {
+    console.debug('[Chats] Could not confirm a removal; it will be looked up:', err);
+  });
   await chatsApi.deleteMemberFile(record, memberId).catch(() => {});
   const scopeId: ScopeId = `chat:${chatId}`;
   const ref = scopeRefOf(chatScopeOf(record));
