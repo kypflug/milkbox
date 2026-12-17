@@ -77,11 +77,31 @@ export interface OwnDomain {
   state: 'active' | 'inactive';
 }
 
+interface OwnDomainRow {
+  host: string;
+  open: number;
+}
+
+function domainOfStatement(env: Env, oid: string): D1PreparedStatement {
+  return env.DB.prepare(`SELECT host, (${OPEN}) AS open FROM domains WHERE owner = ?1`).bind(oid);
+}
+
+function ownDomain(row: OwnDomainRow | null | undefined): OwnDomain | null {
+  return row ? { host: row.host, state: row.open ? 'active' : 'inactive' } : null;
+}
+
 export async function domainOf(env: Env, oid: string): Promise<OwnDomain | null> {
-  const row = await env.DB.prepare(`SELECT host, (${OPEN}) AS open FROM domains WHERE owner = ?1`)
-    .bind(oid)
-    .first<{ host: string; open: number }>();
-  return row && { host: row.host, state: row.open ? 'active' : 'inactive' };
+  return ownDomain(await domainOfStatement(env, oid).first<OwnDomainRow>());
+}
+
+/**
+ * Run the statements, in one transaction → the account's domain as they left
+ * it. Read in the same transaction, so a change from another device right
+ * after can't be taken for this one's outcome.
+ */
+export async function changeDomain(env: Env, oid: string, statements: D1PreparedStatement[]): Promise<OwnDomain | null> {
+  const results = await env.DB.batch<OwnDomainRow>([...statements, domainOfStatement(env, oid)]);
+  return ownDomain(results.at(-1)?.results[0]);
 }
 
 /** A new link's `host`: the caller's own active domain, or null for mb.direct only. */

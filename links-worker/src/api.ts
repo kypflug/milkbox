@@ -7,6 +7,7 @@
 import { canonicalCode, displayCode, hashCode, newCodeBody, ulid } from './codes';
 import {
   bareHost,
+  changeDomain,
   checkDomain,
   connectDomainStatements,
   disableDomainStatement,
@@ -164,13 +165,12 @@ export async function connectDomain(request: Request, env: Env, creator: Creator
   requireAdmin(env, creator);
   const host = checkDomain(env, (await readJsonObject(request)).host);
   // One transaction, so an erase on another device is before all of it or after.
-  await env.DB.batch([
+  const domain = await changeDomain(env, creator.oid, [
     ...connectDomainStatements(env, creator.oid, host, Date.now()),
     touchDomainOwnerStatement(env, creator, host),
   ]);
-  const account = await accountView(env, creator.oid);
-  if (account.domain?.host !== host) throw new HttpError(409, account.domain ? 'domain-exists' : 'domain-taken');
-  return json(account);
+  if (domain?.host !== host) throw new HttpError(409, domain ? 'domain-exists' : 'domain-taken');
+  return json({ ...(await entitlement(env, creator.oid)), domain });
 }
 
 /**
@@ -183,10 +183,13 @@ export async function connectDomain(request: Request, env: Env, creator: Creator
 export async function disconnectDomain(request: Request, env: Env, creator: Creator): Promise<Response> {
   const host = (await readJsonObject(request)).host;
   if (typeof host !== 'string' || !host) throw new HttpError(400, 'bad-domain');
-  await env.DB.batch(removeDomainStatements(env, 'owner = ?1 AND host = ?2', [creator.oid, bareHost(host)]));
-  const account = await accountView(env, creator.oid);
-  if (account.domain) throw new HttpError(409, 'domain-changed');
-  return json(account);
+  const left = await changeDomain(
+    env,
+    creator.oid,
+    removeDomainStatements(env, 'owner = ?1 AND host = ?2', [creator.oid, bareHost(host)]),
+  );
+  if (left) throw new HttpError(409, 'domain-changed');
+  return json(await entitlement(env, creator.oid));
 }
 
 // ─── admin ───
